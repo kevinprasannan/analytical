@@ -13,10 +13,9 @@ It is **not** an execution system: it never emits BUY / SELL / entry / exit /
 target / stop instructions. Discrete outputs are analytical labels
 (`STRONG_BEARISH … STRONG_BULLISH`).
 
-> **Status: Phase 0 — Specification (revised).**
-> No application code, dependencies, or DB migrations yet. `docs/` is the source
-> of truth. A consistency review has been run and a revision pass applied.
-> See [docs/10-ROADMAP.md](docs/10-ROADMAP.md).
+> **Status:** core build complete; see [.claude/CLAUDE.md](.claude/CLAUDE.md) §2
+> for the current phase. **Moving to a new PC?** See
+> [Setting up on a new Windows laptop](#setting-up-on-a-new-windows-laptop-local-no-docker).
 
 ## What V1 does
 
@@ -102,6 +101,135 @@ docker compose -f deploy/docker-compose.yml --profile worker up -d   # separate 
 
 `ANALYTICAL_ACTIVE_PROVIDER` defaults to `stub`; set it to `upstox` (with
 `ANALYTICAL_UPSTOX_ACCESS_TOKEN`) for live data.
+
+## Setting up on a new Windows laptop (local, no Docker)
+
+How this project is moved to, and run on, another Windows PC. Run every command
+in **PowerShell**, one at a time.
+
+### On the OLD laptop — what to carry across
+
+GitHub has the code only. These are git-ignored and must be copied by USB /
+cloud drive (they contain secrets — keep them private, delete the copy after):
+
+| What | Where | Why |
+|------|-------|-----|
+| Database dump | `backend\deploy\backups\analytical-<date>.dump` | all data (market history, astro, gold, Fyers) |
+| Settings | `deploy\.env` | DB URL, Upstox + Fyers app keys/secrets |
+| Login tokens | `backend\.secrets\` | optional — they expire daily anyway |
+| Gold CSVs | `backend\data\gold\` | optional — already inside the database |
+
+Make a fresh dump just before moving (takes ~5 min), from `backend\`:
+
+```powershell
+..\.venv\Scripts\python.exe -m app.ops.backup
+```
+
+### Step 1 — Install the tools
+
+Git, Python 3.12+, Node.js (LTS), PostgreSQL 16. Remember the `postgres`
+password you set during the PostgreSQL install.
+
+### Step 2 — Download the code
+
+```powershell
+git clone https://kevinprasannan@github.com/kevinprasannan/analytical.git D:\Projects\Personal\Analytical
+```
+
+Sign in with the browser (Google login) when asked. Then copy the carried files
+into the same places: `deploy\.env`, `backend\.secrets\`, `backend\data\gold\`.
+The backend reads `deploy\.env` automatically — no need to retype settings.
+
+### Step 3 — Python environment
+
+```powershell
+cd D:\Projects\Personal\Analytical
+```
+```powershell
+python -m venv .venv
+```
+```powershell
+.venv\Scripts\pip install -e backend
+```
+```powershell
+.venv\Scripts\pip install fyers-apiv3==3.2.0 --no-deps
+```
+
+(`fyers-apiv3` must be installed with `--no-deps` — its own pins have no
+Python 3.13 wheels; see `docs/17`.)
+
+### Step 4 — Frontend packages
+
+```powershell
+cd D:\Projects\Personal\Analytical\frontend
+```
+```powershell
+npm install
+```
+
+### Step 5 — Create the database
+
+Open `deploy\.env` in Notepad and copy the password from
+`ANALYTICAL_DATABASE_URL` (the part between `analytical:` and `@`). If `psql`
+is not recognised, first run
+`$env:Path += ";C:\Program Files\PostgreSQL\16\bin"`.
+
+```powershell
+psql -U postgres -c "CREATE ROLE analytical LOGIN PASSWORD 'PASTE_PASSWORD_HERE';" -c "CREATE DATABASE analytical OWNER analytical;"
+```
+
+### Step 6 — Load the data
+
+Several minutes; asks for the `analytical` password:
+
+```powershell
+pg_restore -U analytical -d analytical --no-owner "D:\analytical-move\analytical-2026-11-21-083637.dump"
+```
+
+Do **not** run `alembic` bare — always with `ANALYTICAL_DATABASE_URL` set
+explicitly (a bare `alembic` once wiped the live DB). A restored dump is
+already at the latest migration, so no migration step is needed here.
+
+### Step 7 — Log in to Upstox and Fyers (every day)
+
+From `backend\`:
+
+```powershell
+cd D:\Projects\Personal\Analytical\backend
+```
+```powershell
+..\.venv\Scripts\analytical-provider login
+```
+```powershell
+..\.venv\Scripts\analytical-fyers login
+```
+
+### Step 8 — Start the app (three windows, all from `backend\` / `frontend\`)
+
+API (loopback only — it has no auth):
+
+```powershell
+cd D:\Projects\Personal\Analytical\backend; ..\.venv\Scripts\python.exe -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000
+```
+
+Worker (ingestion cycle, astro catch-up, Fyers sync, nightly backup):
+
+```powershell
+cd D:\Projects\Personal\Analytical\backend; ..\.venv\Scripts\python.exe -m app.worker.cli serve
+```
+
+Frontend (dev, localhost only):
+
+```powershell
+cd D:\Projects\Personal\Analytical\frontend; $env:VITE_SHARE_MODE="0"; npm run dev -- --host 127.0.0.1 --port 5174
+```
+
+Open <http://127.0.0.1:5174>. Check the API at
+<http://127.0.0.1:8000/api/v1/health/ready>.
+
+To share read-only with someone else, use `scripts\share.ps1` (builds the app,
+opens a temporary Cloudflare link with a fresh password) — never expose the
+Vite dev server itself.
 
 ### Backend tests
 
