@@ -2,6 +2,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 import { ApiError } from "@/api/client";
+import { useFyersLoginUrl } from "@/api/queries";
 import { labelStyle } from "@/lib/scoreBands";
 import type { SignalLabel } from "@/api/generated/schema";
 
@@ -155,18 +156,45 @@ export function Empty({ children, action }: { children: ReactNode; action?: Reac
   );
 }
 
+// owner — "can u display link fyers url instead of error mssage": matches
+// the exact message FyersAuthProvider.ensure_authenticated raises
+// (app/fyers/auth.py) — specific enough not to false-positive on an
+// unrelated error, loose enough to catch EXPIRED/UNKNOWN both.
+const FYERS_AUTH_EXPIRED_RE = /Fyers access token is (EXPIRED|UNKNOWN)/;
+
 export function ProblemError({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const p =
     error instanceof ApiError
       ? error.problem
       : { title: "Something went wrong", status: 0, detail: String(error), type: "about:blank" };
+  const isFyersAuthExpired = typeof p.detail === "string" && FYERS_AUTH_EXPIRED_RE.test(p.detail);
+  const loginUrl = useFyersLoginUrl({ enabled: isFyersAuthExpired });
   return (
     <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm">
       <p className="font-semibold text-rose-800">
         {p.title}
         {p.status ? ` (${p.status})` : ""}
       </p>
-      {p.detail && <p className="mt-1 text-rose-700">{p.detail}</p>}
+      {isFyersAuthExpired ? (
+        <p className="mt-1 text-rose-700">
+          Your Fyers login has expired (resets daily at 06:30 IST).{" "}
+          {loginUrl.data?.url ? (
+            <a
+              href={loginUrl.data.url}
+              target="_blank"
+              rel="noreferrer"
+              className="font-semibold text-rose-900 underline"
+            >
+              Log in to Fyers
+            </a>
+          ) : (
+            "Fetching a fresh login link…"
+          )}{" "}
+          — you&apos;ll land back on the Dashboard and the token is captured automatically.
+        </p>
+      ) : (
+        p.detail && <p className="mt-1 text-rose-700">{p.detail}</p>
+      )}
       {p.errors && (
         <ul className="mt-2 list-disc pl-5 text-rose-700">
           {Object.entries(p.errors).map(([field, msg]) => (

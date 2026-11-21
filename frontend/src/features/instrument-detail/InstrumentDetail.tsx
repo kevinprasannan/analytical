@@ -24,11 +24,11 @@ import { LastUpdated } from "@/components/LastUpdated";
 import { AnalysisPanel } from "./panels";
 import { MarketProfilePanel } from "./MarketProfilePanel";
 import { ConstituentsPanel } from "./ConstituentsPanel";
-import { KeyLevelsPanel } from "./KeyLevelsPanel";
 import { CandlesGridPanel } from "./CandlesGridPanel";
 import { GoldenCrossGridPanel } from "./GoldenCrossGridPanel";
 import { FvgGridPanel } from "./FvgGridPanel";
 import { CrtGridPanel } from "./CrtGridPanel";
+import { StructureGridPanel } from "./StructureGridPanel";
 import { GannCyclesPanel } from "./GannCyclesPanel";
 import { GapFadeStudyPanel } from "./GapFadeStudyPanel";
 import { EventCalendarPanel } from "./EventCalendarPanel";
@@ -137,8 +137,17 @@ export function InstrumentDetail() {
             <Link className="text-blue-700 underline" to={`/instruments/${id}/oi-movers`}>
               OI movers
             </Link>
+            <Link className="text-blue-700 underline" to={`/instruments/${id}/oi-movers?tab=premium`}>
+              time value of all strikes
+            </Link>
             <Link className="text-blue-700 underline" to={`/instruments/${id}/premium-decay`}>
               premium decay
+            </Link>
+            <Link className="text-blue-700 underline" to={`/instruments/${id}/strategy-builder`}>
+              strategy builder
+            </Link>
+            <Link className="text-blue-700 underline" to={`/instruments/${id}/smart-view`}>
+              smart view
             </Link>
             <Link className="text-blue-700 underline" to={`/instruments/${id}/backtest`}>
               backtest
@@ -213,6 +222,7 @@ export function InstrumentDetail() {
       {d.instrument_type !== "OPTION" && <FvgGridPanel instrumentId={id} />}
 
       {d.instrument_type !== "OPTION" && <CrtGridPanel instrumentId={id} />}
+      {d.instrument_type !== "OPTION" && <StructureGridPanel instrumentId={id} />}
 
       {d.instrument_type !== "OPTION" && <GannCyclesPanel instrumentId={id} />}
 
@@ -226,8 +236,6 @@ export function InstrumentDetail() {
           <StatGrid rows={[["Status", mpItem.status], ["Reason", mpItem.reason ?? "—"]]} />
         </Panel>
       )}
-
-      <KeyLevelsPanel instrumentId={id} />
 
       <PivotsPanel instrumentId={id} />
 

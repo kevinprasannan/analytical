@@ -32,14 +32,14 @@ def key_levels(
     bands = None
     if at is not None or near is not None or approaching is not None:
         if None in (at, near, approaching):
-            raise ApiError(422, "Unprocessable Entity", "pass all of at / near / approaching or none")
+            raise ApiError(
+                422, "Unprocessable Entity", "pass all of at / near / approaching or none"
+            )
         bands = (at, near, approaching)
     try:
         res = services.key_levels(db, instrument_id, bands=bands)
     except ValueError as exc:
         raise ApiError(422, "Unprocessable Entity", str(exc)) from exc
     if res is None:
-        raise not_found(
-            "instrument, or no completed TPO market-profile session for it yet"
-        )
+        raise not_found("instrument, or no completed TPO market-profile session for it yet")
     return KeyLevelsResponse.model_validate(res)

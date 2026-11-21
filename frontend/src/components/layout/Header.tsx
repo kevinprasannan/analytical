@@ -13,6 +13,8 @@ const NAV = [
   { to: "/config", label: "Config" },
   { to: "/calendar", label: "Calendar" },
   { to: "/astro", label: "Astro" },
+  { to: "/gold", label: "Gold" },
+  { to: "/fyers", label: "Fyers" },
 ];
 
 export function Header() {

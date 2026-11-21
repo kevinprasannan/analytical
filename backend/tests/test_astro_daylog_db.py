@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db
 from app.api.main import create_app
 from app.astro import backfill as bf
-from app.astro.daylog import day_detail, run_almanac, run_daylog
+from app.astro import vedic
+from app.astro.dasha import kp_chain
+from app.astro.daylog import day_detail, run_all_planets_daylog, run_almanac, run_daylog
 
 pytestmark = pytest.mark.db
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -117,6 +119,18 @@ def test_daylog_combination_filter_narrows_and_summarises(session):
     assert combo["filters"]["tithi"] == str(sample["tithi"])
 
 
+def test_daylog_lagna_nakshatra_present_and_filterable(session):
+    """`lagna_nakshatra` (owner — "in Astro daylog need to add lagna
+    natchiram also need"): present on every row, and filters the same way
+    every other text filter on this endpoint already does."""
+    full = run_daylog(session)
+    assert all(r["lagna_nakshatra"] for r in full["items"])
+    sample = full["items"][0]
+    narrowed = run_daylog(session, filters={"lagna_nakshatra": sample["lagna_nakshatra"]})
+    assert 1 <= narrowed["total"] <= full["total"]
+    assert all(r["lagna_nakshatra"] == sample["lagna_nakshatra"] for r in narrowed["items"])
+
+
 def test_daylog_month_filter(session):
     jan = run_daylog(session, filters={"month": 1})
     assert jan["total"] >= 1
@@ -136,6 +150,360 @@ def test_daylog_empty_combo_returns_zeroed_summary_not_error(session):
 def test_daylog_bad_sort_key_raises(session):
     with pytest.raises(ValueError, match="unknown sort key"):
         run_daylog(session, sort="wat")
+
+
+def test_all_planets_daylog_shape_and_columns(session):
+    """Owner — "Lagna (Tula) (Venus) (sevai)(Chitra 6.25) ... like this need
+    all planet": one row per day, every one of the 9 grahas plus the Lagna,
+    each with rashi/rashi_lord/degree/nakshatra/nakshatra_lord."""
+    res = run_all_planets_daylog(session, limit=100)
+    assert res["total"] > 0
+    assert res["columns"] == [
+        "lagna",
+        "sun",
+        "moon",
+        "mars",
+        "mercury",
+        "jupiter",
+        "venus",
+        "saturn",
+        "rahu",
+        "ketu",
+    ]
+    for row in res["items"]:
+        # owner — "ADD TIDHI BEWLO THE DATE"
+        assert 1 <= row["tithi"] <= 30
+        assert row["tithi_name"]
+        assert row["paksha"] in ("Shukla", "Krishna")
+        assert set(row["planets"]) == set(res["columns"])
+        for key, p in row["planets"].items():
+            assert p["rashi"]
+            assert p["rashi_lord"]
+            assert p["nakshatra"]
+            assert p["nakshatra_lord"]
+            assert p["sub_lord"]
+            assert 0.0 <= p["degree"] < 30.0
+            if key == "lagna":
+                assert p["retrograde"] is None
+            else:
+                assert isinstance(p["retrograde"], bool)
+            assert 1 <= p["house_from_lagna"] <= 12
+            assert 1 <= p["house_from_moon"] <= 12
+            assert 1 <= p["lord_relation_moon"] <= 12
+            # owner — "in the columns planet also need highlight different
+            # color": a point is flagged iff its own rashi is the row's own
+            # badhaka sign for that reference — definitional, checked for
+            # every point on every row, not just structurally present.
+            assert isinstance(p["is_badhaka_lagna"], bool)
+            assert isinstance(p["is_badhaka_moon"], bool)
+            assert p["is_badhaka_lagna"] == (p["rashi"] == row["badhaka_lagna"]["badhaka_sign"])
+            assert p["is_badhaka_moon"] == (p["rashi"] == row["badhaka_moon"]["badhaka_sign"])
+            # third reference (owner — "ADD MOON NATCHATRA LORD BASED
+            # BADHAGATHI PATH AND COUNT"): same definitional check, against
+            # the row's own badhaka_naklord sign.
+            assert isinstance(p["is_badhaka_naklord"], bool)
+            assert p["is_badhaka_naklord"] == (p["rashi"] == row["badhaka_naklord"]["badhaka_sign"])
+            # fourth reference (owner, walking through a worked example —
+            # "moon in purva bhadrapada so naksatra jupiter..jupiter in
+            # karka we need to take one lagna and badhagathibathi to
+            # take"): same definitional check, against the row's own
+            # badhaka_lagna_naklord sign.
+            assert isinstance(p["is_badhaka_lagna_naklord"], bool)
+            assert p["is_badhaka_lagna_naklord"] == (
+                p["rashi"] == row["badhaka_lagna_naklord"]["badhaka_sign"]
+            )
+        # a point always lands in its own 1st house (owner — "lagna based
+        # position top row orange and bottom row moon based position")
+        assert row["planets"]["lagna"]["house_from_lagna"] == 1
+        assert row["planets"]["moon"]["house_from_moon"] == 1
+
+
+def test_all_planets_daylog_matches_a_raw_join(session):
+    """Cross-checked against a raw, independently-written read of
+    astro_positions/astro_days for one day — not the module's own query."""
+    res = run_all_planets_daylog(session, limit=100)
+    row = res["items"][0]
+    raw_sun = (
+        session.execute(
+            text(
+                "select rashi, rashi_index, degree, nakshatra, nakshatra_lord, retrograde, "
+                "longitude "
+                "from astro_positions where as_of_date = :d and body = 'SUN'"
+            ),
+            {"d": row["d"]},
+        )
+        .mappings()
+        .one()
+    )
+    sun = row["planets"]["sun"]
+    assert sun["rashi"] == raw_sun["rashi"]
+    assert sun["rashi_lord"] == vedic.RASHI_LORDS[int(raw_sun["rashi_index"])].title()
+    assert sun["degree"] == round(float(raw_sun["degree"]), 2)
+    assert sun["nakshatra"] == raw_sun["nakshatra"]
+    assert sun["nakshatra_lord"] == raw_sun["nakshatra_lord"].title()
+    assert sun["sub_lord"] == kp_chain(float(raw_sun["longitude"]))["sub_lord"]
+    assert sun["retrograde"] == bool(raw_sun["retrograde"])
+
+    # lord_relation_moon (owner — "here its Moon naksatra based another one
+    # add moon based also add"): Sun's own nakshatra-lord's rashi, counted
+    # with the Moon's own rashi as house 1 — cross-checked against two
+    # further raw, independently-written lookups (the lord's own rashi that
+    # day, and the Moon's own rashi), not the module's own `positions` map.
+    raw_lord_ri = session.execute(
+        text("select rashi_index from astro_positions where as_of_date = :d and body = :b"),
+        {"d": row["d"], "b": raw_sun["nakshatra_lord"].upper()},
+    ).scalar_one()
+    raw_moon_ri = session.execute(
+        text("select rashi_index from astro_positions where as_of_date = :d and body = 'MOON'"),
+        {"d": row["d"]},
+    ).scalar_one()
+    assert sun["lord_relation_moon"] == ((int(raw_lord_ri) - int(raw_moon_ri)) % 12) + 1
+
+    raw_lagna = (
+        session.execute(
+            text(
+                "select lagna_rashi, lagna_rashi_index, lagna_longitude, "
+                "lagna_nakshatra, lagna_nakshatra_index "
+                "from astro_days where as_of_date = :d"
+            ),
+            {"d": row["d"]},
+        )
+        .mappings()
+        .one()
+    )
+    lagna = row["planets"]["lagna"]
+    assert lagna["rashi"] == raw_lagna["lagna_rashi"]
+    assert lagna["rashi_lord"] == vedic.RASHI_LORDS[int(raw_lagna["lagna_rashi_index"])].title()
+    assert lagna["degree"] == round(vedic.degree_in_sign(float(raw_lagna["lagna_longitude"])), 2)
+    assert lagna["nakshatra"] == raw_lagna["lagna_nakshatra"]
+    assert (
+        lagna["nakshatra_lord"]
+        == vedic.NAKSHATRA_LORDS[int(raw_lagna["lagna_nakshatra_index"])].title()
+    )
+    assert lagna["sub_lord"] == kp_chain(float(raw_lagna["lagna_longitude"]))["sub_lord"]
+
+    raw_moon_ri = session.execute(
+        text("select rashi_index from astro_positions where as_of_date = :d and body = 'MOON'"),
+        {"d": row["d"]},
+    ).scalar_one()
+    lagna_ri = int(raw_lagna["lagna_rashi_index"])
+    sun_ri = int(raw_sun["rashi_index"])
+    assert sun["house_from_lagna"] == ((sun_ri - lagna_ri) % 12) + 1
+    assert sun["house_from_moon"] == ((sun_ri - int(raw_moon_ri)) % 12) + 1
+    assert lagna["house_from_lagna"] == 1
+    assert lagna["house_from_moon"] == ((lagna_ri - int(raw_moon_ri)) % 12) + 1
+
+    # Baadhagaadhipathi alerts (owner — "add bathagathibathi sign & lord
+    # alert / and add badhagathi bathi based moon sign") — cross-checked
+    # against vedic.badhaka_from() fed the raw reference rashi directly.
+    moon_ri = int(raw_moon_ri)
+    exp_lagna_house, exp_lagna_sign, exp_lagna_lord = vedic.badhaka_from(lagna_ri)
+    assert row["badhaka_lagna"]["reference_sign"] == vedic.RASHIS[lagna_ri]
+    assert row["badhaka_lagna"]["badhaka_house"] == exp_lagna_house
+    assert row["badhaka_lagna"]["badhaka_sign"] == vedic.RASHIS[exp_lagna_sign]
+    assert row["badhaka_lagna"]["badhaka_lord"] == exp_lagna_lord.title()
+    exp_moon_house, exp_moon_sign, exp_moon_lord = vedic.badhaka_from(moon_ri)
+    assert row["badhaka_moon"]["reference_sign"] == vedic.RASHIS[moon_ri]
+    assert row["badhaka_moon"]["badhaka_house"] == exp_moon_house
+    assert row["badhaka_moon"]["badhaka_sign"] == vedic.RASHIS[exp_moon_sign]
+    assert row["badhaka_moon"]["badhaka_lord"] == exp_moon_lord.title()
+
+    # third reference (owner — "ADD MOON NATCHATRA LORD BASED BADHAGATHI
+    # PATH AND COUNT"): the Moon's own *current* nakshatra-lord's rashi —
+    # cross-checked against two further raw, independently-written lookups
+    # (the Moon's own nakshatra-lord that day, then that lord's own rashi),
+    # not the module's own `positions` map.
+    raw_moon_naklord = session.execute(
+        text("select nakshatra_lord from astro_positions where as_of_date = :d and body = 'MOON'"),
+        {"d": row["d"]},
+    ).scalar_one()
+    raw_naklord_ri = session.execute(
+        text("select rashi_index from astro_positions where as_of_date = :d and body = :b"),
+        {"d": row["d"], "b": raw_moon_naklord.upper()},
+    ).scalar_one()
+    exp_nl_house, exp_nl_sign, exp_nl_lord = vedic.badhaka_from(int(raw_naklord_ri))
+    assert row["badhaka_naklord"]["reference_sign"] == vedic.RASHIS[int(raw_naklord_ri)]
+    assert row["badhaka_naklord"]["badhaka_house"] == exp_nl_house
+    assert row["badhaka_naklord"]["badhaka_sign"] == vedic.RASHIS[exp_nl_sign]
+    assert row["badhaka_naklord"]["badhaka_lord"] == exp_nl_lord.title()
+
+    # fourth reference (owner, walking through a worked example — "moon in
+    # purva bhadrapada so naksatra jupiter..jupiter in karka we need to
+    # take one lagna and badhagathibathi to take"): the same chain started
+    # from the Lagna's own nakshatra — cross-checked against two further
+    # raw, independently-written lookups (the Lagna's own nakshatra index
+    # from astro_days, then vedic.NAKSHATRA_LORDS and that lord's own
+    # rashi), not the module's own `positions` map.
+    raw_lagna_naknak_idx = session.execute(
+        text("select lagna_nakshatra_index from astro_days where as_of_date = :d"),
+        {"d": row["d"]},
+    ).scalar_one()
+    raw_lagna_naklord = vedic.NAKSHATRA_LORDS[int(raw_lagna_naknak_idx)].upper()
+    raw_lagna_naklord_ri = session.execute(
+        text("select rashi_index from astro_positions where as_of_date = :d and body = :b"),
+        {"d": row["d"], "b": raw_lagna_naklord},
+    ).scalar_one()
+    exp_ln_house, exp_ln_sign, exp_ln_lord = vedic.badhaka_from(int(raw_lagna_naklord_ri))
+    assert row["badhaka_lagna_naklord"]["reference_sign"] == vedic.RASHIS[int(raw_lagna_naklord_ri)]
+    assert row["badhaka_lagna_naklord"]["badhaka_house"] == exp_ln_house
+    assert row["badhaka_lagna_naklord"]["badhaka_sign"] == vedic.RASHIS[exp_ln_sign]
+    assert row["badhaka_lagna_naklord"]["badhaka_lord"] == exp_ln_lord.title()
+
+
+def test_all_planets_daylog_tithi_shoonya_matches_the_pure_table(session):
+    """Owner — "add thithi soonya rasi bold black and planet bold like some
+    color": `is_shoonya`/`shoonya_rashis` cross-checked against a raw tithi
+    lookup fed into the pure `vedic.tithi_shoonya_rashis()` directly — not
+    the module's own query — for every row in the sample, not just one.
+    `shoonya_rashis` grew from a bare list of names to `{rashi, lord}` pairs
+    (owner — "badaga lord /shoonya lord little symbol") — the lord
+    cross-checked against `vedic.RASHI_LORDS` directly, same pattern.
+    `is_shoonya_lord` (owner — "shoonya lord note in planet columns")
+    cross-checked the same way: true iff that graha's own body name is one
+    of today's void rashis' ruling lords, always false for the Lagna."""
+    res = run_all_planets_daylog(session, limit=100)
+    for row in res["items"]:
+        raw = (
+            session.execute(
+                text("select tithi, paksha from astro_days where as_of_date = :d"),
+                {"d": row["d"]},
+            )
+            .mappings()
+            .one()
+        )
+        raw_tithi = int(raw["tithi"])
+        assert row["tithi"] == raw_tithi
+        assert row["tithi_name"] == vedic.tithi_name(raw_tithi)
+        assert row["paksha"] == raw["paksha"]
+        expected_ris = vedic.tithi_shoonya_rashis(raw_tithi)
+        assert row["shoonya_rashis"] == [
+            {"rashi": vedic.RASHIS[ri], "lord": vedic.RASHI_LORDS[ri].title()}
+            for ri in expected_ris
+        ]
+        expected_rashi_names = {vedic.RASHIS[ri] for ri in expected_ris}
+        # upper-case explicitly, not assumed from vedic.RASHI_LORDS' own
+        # casing — caught a real bug this way: the first cut compared
+        # `body.lower()` against un-upper-cased `RASHI_LORDS` values, which
+        # are themselves upper-case ("VENUS"), so the comparison silently
+        # always failed on both the backend *and* this test (whose own
+        # `expected_lords` had the same un-upper-cased mismatch) — passing
+        # for the wrong reason until checked against real live data.
+        expected_lords = {vedic.RASHI_LORDS[ri].upper() for ri in expected_ris}
+        for key, p in row["planets"].items():
+            assert p["is_shoonya"] == (p["rashi"] in expected_rashi_names)
+            if key == "lagna":
+                assert p["is_shoonya_lord"] is False
+            else:
+                assert p["is_shoonya_lord"] == (key.upper() in expected_lords)
+
+
+def test_all_planets_daylog_includes_future_days_without_ohlc(session):
+    """Owner — "ALL PLANET ADD NEXT FUTURE DATE ATLEAST 2 OR 3 DATES WITH
+    OUT ohlc gAP": `_seed` backfills `astro_days` 10 calendar days past the
+    last D1 bar, so this is exactly the real shape — some rows have no
+    candle yet. Those rows still carry full planet/tithi data, just null
+    open/high/low/close/gap_pct/ret_pct/range_pct, and still sort under an
+    explicit `-ret` after every real-candle row rather than crashing on a
+    None comparison (the function's own default sort changed to `-d`
+    2026-10-12, so this test pins `-ret` explicitly rather than relying on
+    it)."""
+    res = run_all_planets_daylog(session, sort="-ret", limit=100)
+    assert res["total"] > 12  # 12 D1 bars + at least a few future astro_days rows
+    future_rows = [r for r in res["items"] if r["close"] is None]
+    assert len(future_rows) >= 2
+    for r in future_rows:
+        assert r["open"] is None
+        assert r["high"] is None
+        assert r["low"] is None
+        assert r["gap_pct"] is None
+        assert r["ret_pct"] is None
+        assert r["range_pct"] is None
+        # planet/tithi data is independent of the market candle — still full
+        assert r["tithi_name"]
+        assert set(r["planets"]) == set(res["columns"])
+        for p in r["planets"].values():
+            assert p["rashi"]
+    # every real-candle row still sorts before every future (null) row
+    real_rows = [r for r in res["items"] if r["close"] is not None]
+    last_real_idx = max(res["items"].index(r) for r in real_rows)
+    first_future_idx = min(res["items"].index(r) for r in future_rows)
+    assert last_real_idx < first_future_idx
+
+
+def test_all_planets_daylog_sort_and_date_range(session):
+    full = run_all_planets_daylog(session, sort="d", limit=100)
+    days = [r["d"] for r in full["items"]]
+    assert days == sorted(days)
+
+    mid = full["items"][len(full["items"]) // 2]["d"]
+    narrowed = run_all_planets_daylog(session, start=date.fromisoformat(mid), sort="d", limit=100)
+    assert 0 < narrowed["total"] < full["total"]
+    assert all(r["d"] >= mid for r in narrowed["items"])
+
+    # owner — "default order by need date desc": the default (no `sort`
+    # given) matches an explicit `-d`, not the prior `-ret` default.
+    default = run_all_planets_daylog(session, limit=100)
+    explicit_desc = run_all_planets_daylog(session, sort="-d", limit=100)
+    default_days = [r["d"] for r in default["items"]]
+    assert default_days == [r["d"] for r in explicit_desc["items"]]
+    assert default_days == sorted(default_days, reverse=True)
+
+
+def test_all_planets_daylog_bad_sort_is_rejected(session):
+    with pytest.raises(ValueError, match="unknown sort key"):
+        run_all_planets_daylog(session, sort="nope")
+
+
+def test_all_planets_daylog_moon_nakshatra_and_naklord_rashi_filters(session):
+    """Owner — "Moon askathra based and their naksatra place based": two new
+    optional filters on the same day log — the Moon's own nakshatra, and
+    separately the Moon's nakshatra-lord's own current rashi ("place").
+    Both narrow the already-full set rather than requiring one to be picked
+    first (same "no filter = every day" convention this screen already
+    uses)."""
+    full = run_all_planets_daylog(session, limit=500)
+    assert full["total"] > 0
+
+    target_nakshatra = full["items"][0]["planets"]["moon"]["nakshatra"]
+    by_nakshatra = run_all_planets_daylog(session, moon_nakshatra=target_nakshatra, limit=500)
+    assert 0 < by_nakshatra["total"] <= full["total"]
+    assert by_nakshatra["filters"] == {"moon_nakshatra": target_nakshatra}
+    for r in by_nakshatra["items"]:
+        assert r["planets"]["moon"]["nakshatra"] == target_nakshatra
+
+    # case-insensitive, matching `_match`/`_TEXT_FILTERS`'s own convention
+    lower = run_all_planets_daylog(session, moon_nakshatra=target_nakshatra.lower(), limit=500)
+    assert lower["total"] == by_nakshatra["total"]
+
+    # the lord's own rashi ("place") — cross-checked against each row's own
+    # `planets[lord]["rashi"]`, a different code path than the filter's own
+    # `vedic.RASHIS[moon_naklord_ri]` lookup, not a circular check.
+    first = full["items"][0]
+    lord = first["planets"]["moon"]["nakshatra_lord"]
+    target_rashi = first["planets"][lord.lower()]["rashi"]
+    by_rashi = run_all_planets_daylog(session, moon_naklord_rashi=target_rashi, limit=500)
+    assert 0 < by_rashi["total"] <= full["total"]
+    assert by_rashi["filters"] == {"moon_naklord_rashi": target_rashi}
+    for r in by_rashi["items"]:
+        lord2 = r["planets"]["moon"]["nakshatra_lord"]
+        assert r["planets"][lord2.lower()]["rashi"] == target_rashi
+
+    # both together AND, same convention as every other multi-filter day
+    # log in this app (e.g. transit_study's rashi+nakshatra+retrograde)
+    combined = run_all_planets_daylog(
+        session,
+        moon_nakshatra=target_nakshatra,
+        moon_naklord_rashi=target_rashi,
+        limit=500,
+    )
+    assert combined["total"] <= min(by_nakshatra["total"], by_rashi["total"])
+
+    # a value valid in isolation but never co-occurring narrows to zero, not
+    # an error — a real answer, same convention as every other filter here
+    narrowest = run_all_planets_daylog(
+        session, moon_nakshatra=target_nakshatra, moon_naklord_rashi="Dhanu", limit=500
+    )
+    assert narrowest["total"] >= 0
 
 
 def test_almanac_includes_days_without_a_candle(session):
@@ -189,6 +557,14 @@ def test_day_detail_has_market_and_astro(session):
     assert 0.0 <= lagna["degree"] < 30.0 and 0 <= lagna["rashi_index"] <= 11
     assert det["astro"]["shadbala"] == []  # fixture built with_shadbala=False
 
+    # rashi_lord / sub_lord added for the shared PlanetCell (owner — "Market
+    # — intraday below need to add that all planet particular date row
+    # here") — cross-checked against vedic.RASHI_LORDS / kp_chain directly
+    # for every position, not just the Lagna.
+    for p in det["astro"]["positions"]:
+        assert p["rashi_lord"] == vedic.RASHI_LORDS[p["rashi_index"]].title()
+        assert p["sub_lord"] == kp_chain(p["longitude"])["sub_lord"]
+
     # diff vs the previous weekday
     a = det["astro"]
     assert a["prev_date"] is not None and a["prev_date"] < day
@@ -210,6 +586,35 @@ def test_day_detail_has_market_and_astro(session):
     first = day_detail(session, d=date.fromisoformat(first_day))["astro"]
     if first["prev_date"] is None:
         assert all(not p["changed_pada"] and not p["changed_rashi"] for p in first["positions"])
+
+    # owner — "need to show this row in the chart below": the same four
+    # highlight flags the All-planets day log already shows per point are
+    # now on day_detail's own positions too, cross-checked against the
+    # sibling `badhaka`/`tithi_shoonya` fields already in this same
+    # response (not a separate raw query — both are built from the same
+    # astro_days/astro_positions read).
+    lagna_badhaka_sign = next(
+        (b["badhaka_sign"] for b in a["badhaka"] if b["frame"] == "lagna"), None
+    )
+    moon_badhaka_sign = next(
+        (b["badhaka_sign"] for b in a["badhaka"] if b["frame"] == "moon"), None
+    )
+    shoonya_rashi_names = (
+        {r["name"] for r in a["tithi_shoonya"]["shoonya_rashis"]} if a["tithi_shoonya"] else set()
+    )
+    shoonya_lord_names = (
+        {vedic.RASHI_LORDS[r["index"]].title() for r in a["tithi_shoonya"]["shoonya_rashis"]}
+        if a["tithi_shoonya"]
+        else set()
+    )
+    for p in a["positions"]:
+        assert p["is_shoonya"] == (p["rashi"] in shoonya_rashi_names)
+        if p["body"] == "Lagna":
+            assert p["is_shoonya_lord"] is False
+        else:
+            assert p["is_shoonya_lord"] == (p["body"] in shoonya_lord_names)
+        assert p["is_badhaka_lagna"] == (p["rashi"] == lagna_badhaka_sign)
+        assert p["is_badhaka_moon"] == (p["rashi"] == moon_badhaka_sign)
 
 
 def test_day_detail_unknown_date_is_none(session):

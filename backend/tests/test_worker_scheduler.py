@@ -126,6 +126,86 @@ def test_universe_roll_and_backup_jobs_present_by_default_and_toggleable():
     assert off.get_job("analytical-db-backup") is None
 
 
+def test_fyers_sync_job_present_by_default_and_toggleable():
+    # owner 2026-10-28 — "FILL ORDER ... EVERYDAY": Fyers sync had always
+    # been manual-only, so a whole trading day went unnoticed/unsynced.
+    on = sched.build_scheduler(
+        lambda: None, Settings(fyers_daily_sync=True, fyers_sync_interval_seconds=4321)
+    )
+    job = on.get_job("analytical-fyers-sync")
+    assert job is not None and job.coalesce is True
+    assert job.trigger.interval == timedelta(seconds=4321)
+
+    off = sched.build_scheduler(lambda: None, Settings(fyers_daily_sync=False))
+    assert off.get_job("analytical-fyers-sync") is None
+
+
+def test_fyers_sync_skips_quietly_when_not_configured():
+    # no client_id at all -> module not set up in this environment.
+    assert sched.run_fyers_sync(Settings(fyers_client_id=None)) is None  # must not raise
+
+
+def test_fyers_sync_skips_when_token_not_currently_valid(monkeypatch):
+    from analytical_core.enums import ProviderAuthState
+
+    class _FakeAuth:
+        def __init__(self, _settings):
+            pass
+
+        def auth_state(self):
+            return ProviderAuthState.EXPIRED
+
+    monkeypatch.setattr("app.fyers.auth.FyersAuthProvider", _FakeAuth)
+    called: list[int] = []
+    monkeypatch.setattr("app.fyers.sync.sync_range", lambda *a, **k: called.append(1))
+    assert sched.run_fyers_sync(Settings(fyers_client_id="x")) is None
+    assert not called
+
+
+def test_fyers_sync_calls_sync_range_over_the_configured_lookback_window(monkeypatch):
+    from datetime import date as _date
+
+    from analytical_core.enums import ProviderAuthState
+
+    class _FakeAuth:
+        def __init__(self, _settings):
+            pass
+
+        def auth_state(self):
+            return ProviderAuthState.OK
+
+        def access_token(self):
+            return "tok"
+
+    monkeypatch.setattr(sched, "session_scope", _fake_scope)
+    monkeypatch.setattr("app.fyers.auth.FyersAuthProvider", _FakeAuth)
+    monkeypatch.setattr(
+        "app.fyers.client.FyersReportsClient",
+        lambda *, client_id, token_provider: SimpleNamespace(),
+    )
+    seen: dict = {}
+
+    def _fake_sync_range(_session, _client, *, start, end):
+        seen.update(start=start, end=end)
+        return {"trades": 0, "charges": 0, "ledger_entries": 0, "realized_pnl": 0}
+
+    monkeypatch.setattr("app.fyers.sync.sync_range", _fake_sync_range)
+    result = sched.run_fyers_sync(Settings(fyers_client_id="x", fyers_sync_lookback_days=3))
+    assert seen
+    span = _date.fromisoformat(seen["end"]) - _date.fromisoformat(seen["start"])
+    assert span.days == 3
+    assert result == {"trades": 0, "charges": 0, "ledger_entries": 0, "realized_pnl": 0}
+
+
+def test_fyers_sync_never_raises_on_unexpected_error(monkeypatch):
+    class _FakeAuth:
+        def __init__(self, _settings):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr("app.fyers.auth.FyersAuthProvider", _FakeAuth)
+    assert sched.run_fyers_sync(Settings(fyers_client_id="x")) is None  # must not raise
+
+
 def test_tick_skips_when_gate_closed(monkeypatch):
     monkeypatch.setattr(sched, "session_scope", _fake_scope)
     monkeypatch.setattr(sched, "evaluate_gate", lambda *a, **k: GateDecision(False, "holiday"))

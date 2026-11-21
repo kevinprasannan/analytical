@@ -44,5 +44,5 @@ def oi_pulse(
         raise not_found("oi pulse (no option instruments / no spot / unknown expiry)")
     payload = oi_pulse_to_dict(pulse)
     payload["underlying_id"] = underlying_id
-    payload["expiries"] = [e.isoformat() for e in services.option_expiries(db, underlying_id)]
+    payload["expiries"] = services.option_expiries_for_display(db, underlying_id, payload["expiry"])
     return OiPulseResponse.model_validate(payload)

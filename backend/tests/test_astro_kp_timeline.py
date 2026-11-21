@@ -7,23 +7,66 @@ from datetime import date
 import pytest
 
 from app.astro.ephemeris import AstroEngine
-from app.astro.kp_timeline import _parse_hm, kp_session_timeline
+from app.astro.kp_timeline import _parse_clock, kp_session_timeline
 
 _MUMBAI = (19.076090, 72.877426)
 _LORDS = {"Ketu", "Venus", "Sun", "Moon", "Mars", "Rahu", "Jupiter", "Saturn", "Mercury"}
 _RELS = {"friend", "neutral", "enemy"}
 
 
-def test_parse_hm_bounds():
-    assert _parse_hm("15:40") == 940
-    for bad in ("09:00", "08:59", "24:00", "9:0", "nope"):
+def test_parse_clock_bounds():
+    # a plain clock-time parser — no session-window floor here (that moved to
+    # kp_session_timeline itself, tested separately below), so 09:00/08:59 are
+    # both fine clock times now, only a genuinely malformed one is rejected
+    assert _parse_clock("15:40", label="x") == 940
+    assert _parse_clock("09:00", label="x") == 540
+    assert _parse_clock("08:59", label="x") == 539
+    # "9:0" (no leading zero) is not tested here as malformed — this parser
+    # accepts it fine (the router's own `pattern=r"^\d{2}:\d{2}$"` already
+    # enforces 2-digit padding at the API boundary before this is called)
+    for bad in ("24:00", "nope"):
         with pytest.raises(ValueError):
-            _parse_hm(bad)
+            _parse_clock(bad, label="x")
+
+
+def test_start_before_0900_is_rejected():
+    # owner 2026-09-29 — "need opening time 09:00 & 09:15 enough": start must
+    # be 09:00 or later, the app's usual session-chart reference
+    with pytest.raises(ValueError, match="09:00"):
+        kp_session_timeline(
+            AstroEngine(), d=date(2026, 3, 3), lat=_MUMBAI[0], lon=_MUMBAI[1], start="08:45"
+        )
+
+
+def test_end_before_or_equal_start_is_rejected():
+    with pytest.raises(ValueError, match="after start"):
+        kp_session_timeline(
+            AstroEngine(),
+            d=date(2026, 3, 3),
+            lat=_MUMBAI[0],
+            lon=_MUMBAI[1],
+            start="09:15",
+            end="09:15",
+        )
+
+
+def test_start_0915_shifts_the_first_bracket():
+    eng = AstroEngine()
+    kw = dict(d=date(2026, 8, 12), lat=_MUMBAI[0], lon=_MUMBAI[1], end="15:30")
+    default = kp_session_timeline(eng, **kw)
+    shifted = kp_session_timeline(eng, start="09:15", **kw)
+    assert default["rows"][0]["start"] == "09:00"
+    assert shifted["rows"][0]["start"] == "09:15"
+    assert shifted["rows"][-1]["end"] == "15:30"  # end untouched
+    # a shorter window can only ever have as many or fewer brackets
+    assert len(shifted["rows"]) <= len(default["rows"])
 
 
 def test_level_guard():
     with pytest.raises(ValueError, match="level"):
-        kp_session_timeline(AstroEngine(), d=date(2026, 3, 3), lat=_MUMBAI[0], lon=_MUMBAI[1], level="x")
+        kp_session_timeline(
+            AstroEngine(), d=date(2026, 3, 3), lat=_MUMBAI[0], lon=_MUMBAI[1], level="x"
+        )
 
 
 def test_sub_sub_makes_more_brackets_than_sub():
@@ -45,7 +88,7 @@ def test_brackets_shape_and_values():
     # first bracket opens at 09:00, last closes at the session end, contiguous
     assert rows[0]["start"] == "09:00"
     assert rows[-1]["end"] == "15:30"
-    for a, b in zip(rows, rows[1:]):
+    for a, b in zip(rows, rows[1:], strict=False):
         assert a["end"] == b["start"], "brackets must tile without gaps"
         assert a["start"] < a["end"]
     for row in rows:
@@ -56,12 +99,15 @@ def test_brackets_shape_and_values():
         lh = row["lagna_houses"]
         assert {lh["sign"], lh["star"], lh["sub"]} <= set(range(1, 13))
         assert row["market"] is None  # no bars passed in this test
-    # every bracket boundary is a real change in one of the two chains
-    def key(row):
-        k = lambda p: (p["sign_lord"], p["star_lord"], p["sub_lord"], p["sub_sub_lord"])
-        return (k(row["lagna"]), k(row["moon"]))
 
-    for a, b in zip(rows, rows[1:]):
+    # every bracket boundary is a real change in one of the two chains
+    def chain_tuple(p):
+        return (p["sign_lord"], p["star_lord"], p["sub_lord"], p["sub_sub_lord"])
+
+    def key(row):
+        return (chain_tuple(row["lagna"]), chain_tuple(row["moon"]))
+
+    for a, b in zip(rows, rows[1:], strict=False):
         assert key(a) != key(b)
     # the Moon's star lord is constant across a single session
     assert len({row["moon"]["star_lord"] for row in rows}) == 1
@@ -81,7 +127,12 @@ def test_bracket_market_open_close():
 
     bars = {m: (100.0 + m, 100.5 + m) for m in range(540, 560)}
     r = _bracket_market(bars, 545, 550)  # minutes 545..549
-    assert r == {"open": 645.0, "close": 649.5, "change": 4.5, "change_pct": round(4.5 / 645 * 100, 3)}
+    assert r == {
+        "open": 645.0,
+        "close": 649.5,
+        "change": 4.5,
+        "change_pct": round(4.5 / 645 * 100, 3),
+    }
     assert _bracket_market(bars, 700, 720) is None
     assert _bracket_market(None, 545, 550) is None
 

@@ -902,6 +902,32 @@ def option_expiries(db: Session, underlying_id: int, *, only_tracked: bool = Fal
     return list(db.execute(stmt.distinct().order_by(m.Instrument.expiry_date)).scalars())
 
 
+def option_expiries_for_display(db: Session, underlying_id: int, current_expiry: str) -> list[str]:
+    """The expiry list a picker dropdown should offer — owner (2026-09-28):
+    "option chain need to move one by one near expiry old expiry data no
+    need to show if its much more data data need to move historical data".
+    A live check found the reason this mattered: `option_expiries()` (used
+    unfiltered by the option-chain/OI-pulse/premium-decay routers) returns
+    *every* expiry ever tracked, and old, already-rolled-off ones don't get
+    deleted — their instrument rows and OI/price history just stay in the
+    table with `is_tracked=False`. On this dev DB that was already 874
+    untracked option instruments carrying **3M+** stale OHLCV bars and 3M+
+    stale OI rows, dwarfing the 372 currently-tracked ones — exactly the
+    "much more data" the owner flagged, not a hypothetical. Narrows the
+    dropdown to `only_tracked=True` expiries (ISO strings, ascending),
+    always including `current_expiry` even if it just rolled off tracking
+    moments ago, so a page that's mid-view of that expiry never shows a
+    dropdown missing its own selected value. This only changes what the
+    picker *offers*; it does not delete or move any row — an explicit
+    `?expiry=` for an old date still resolves via the full
+    `option_expiries()` list in `option_chain()`, so a direct/bookmarked
+    link to a past expiry still works, it's just no longer suggested."""
+    tracked = [e.isoformat() for e in option_expiries(db, underlying_id, only_tracked=True)]
+    if current_expiry and current_expiry not in tracked:
+        tracked = sorted([*tracked, current_expiry])
+    return tracked
+
+
 def _pick_near_expiry(db: Session, underlying_id: int, reference_date, expiries: list):
     """The auto-picked "near" expiry for ``option_chain``/``oi_pulse``/
     ``oi_mover_ltp_trace`` when the caller doesn't name one explicitly.
@@ -1180,6 +1206,17 @@ def premium_decay(db: Session, underlying_id: int, *, expiry=None, provider: str
 # ======================================================================================
 
 
+def _chain_atm_iv(chain) -> float | None:
+    """ATM IV: the average of the ATM strike's call & put IV (whichever are present)."""
+    atm_row = next((r for r in chain.rows if r.strike == chain.atm_strike), None)
+    if atm_row is None:
+        return None
+    ivs = [
+        x.iv for x in (atm_row.call, atm_row.put) if x is not None and x.iv is not None and x.iv > 0
+    ]
+    return sum(ivs) / len(ivs) if ivs else None
+
+
 def option_strategies(
     db: Session,
     underlying_id: int,
@@ -1222,16 +1259,7 @@ def option_strategies(
             for row in ch.rows
         ]
 
-    # ATM IV: average of the ATM strike's call & put IV (whichever are present)
-    atm_iv = None
-    atm_row = next((r for r in chain.rows if r.strike == chain.atm_strike), None)
-    if atm_row is not None:
-        ivs = [
-            x.iv
-            for x in (atm_row.call, atm_row.put)
-            if x is not None and x.iv is not None and x.iv > 0
-        ]
-        atm_iv = sum(ivs) / len(ivs) if ivs else None
+    atm_iv = _chain_atm_iv(chain)
 
     # a later expiry for calendars
     far_quotes = far_expiry = None
@@ -1266,6 +1294,105 @@ def option_strategies(
         far_quotes=far_quotes,
         far_expiry=far_expiry,
     )
+
+
+def option_strategy_payoff(
+    db: Session,
+    underlying_id: int,
+    *,
+    legs: list[dict],
+    expiry=None,
+    provider: str | None = None,
+    charge_per_trade: float = 50.0,
+    lot_size: int | None = None,
+    pad_steps: int = 6,
+):
+    """Payoff of a hand-built position (docs/05 §11.7) — the manual counterpart to
+    :func:`option_strategies`. ``legs`` are ledger rows ``{option_type, strike, side,
+    lots, entry_price?, exit_price?}``: an open leg's missing ``entry_price`` defaults
+    to its live LTP from the chain, and its LTP is the mark-to-market price; a booked
+    leg (``exit_price`` set) just realises its P&L. Charges are a flat
+    ``charge_per_trade`` per executed trade. Returns ``None`` when the underlying has
+    no option chain; raises ``ValueError`` (-> 422) for input the chain cannot
+    resolve. Illustrative analytical output, not advice."""
+    from datetime import date
+
+    from analytical_core.options import BuilderConfig, BuilderLegInput, build_payoff, payoff_to_dict
+
+    chain = option_chain(db, underlying_id, expiry=expiry, provider=provider)
+    if chain is None:
+        return None
+
+    ltp_by: dict[tuple[float, str], float | None] = {}
+    for row in chain.rows:
+        ltp_by[(float(row.strike), "CE")] = row.call.ltp if row.call else None
+        ltp_by[(float(row.strike), "PE")] = row.put.ltp if row.put else None
+
+    if lot_size is None:
+        lot_size = db.execute(
+            select(m.Instrument.lot_size)
+            .where(
+                m.Instrument.instrument_type == InstrumentType.OPTION,
+                m.Instrument.underlying_id == underlying_id,
+                m.Instrument.expiry_date == date.fromisoformat(chain.expiry),
+                m.Instrument.lot_size.is_not(None),
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+    if not lot_size:
+        raise ValueError("lot size unknown for this underlying — supply lot_size")
+
+    inputs: list[BuilderLegInput] = []
+    for i, lg in enumerate(legs):
+        strike, otype = float(lg["strike"]), lg["option_type"]
+        booked = lg.get("exit_price") is not None
+        ltp = ltp_by.get((strike, otype))
+        entry = lg.get("entry_price")
+        if entry is None:
+            if ltp is None:
+                raise ValueError(
+                    f"leg {i + 1}: no live LTP for {int(strike)} {otype} on {chain.expiry} "
+                    "— enter the entry price"
+                )
+            entry = ltp
+        inputs.append(
+            BuilderLegInput(
+                option_type=otype,
+                strike=strike,
+                side=lg["side"],
+                lots=int(lg["lots"]),
+                entry_price=float(entry),
+                exit_price=None if not booked else float(lg["exit_price"]),
+                opening_charge=bool(lg.get("opening_charge", True)),
+                ltp_now=None if booked else ltp,
+            )
+        )
+
+    strikes = sorted(float(r.strike) for r in chain.rows)
+    diffs = [b - a for a, b in zip(strikes, strikes[1:], strict=False) if b - a > 0]
+    step = min(diffs) if diffs else 50.0
+    atm_iv = _chain_atm_iv(chain)
+    payoff = build_payoff(
+        inputs,
+        spot=chain.spot,
+        config=BuilderConfig(
+            lot_size=int(lot_size),
+            charge_per_trade=float(charge_per_trade),
+            ladder_step=step,
+            pad_steps=pad_steps,
+        ),
+        atm_iv=atm_iv,
+        t_years=chain.t_years,
+        risk_free_rate=chain.risk_free_rate,
+    )
+    return {
+        "underlying_symbol": chain.underlying_symbol,
+        "spot": chain.spot,
+        "expiry": chain.expiry,
+        "days_to_expiry": chain.days_to_expiry,
+        "atm_iv": atm_iv,
+        **payoff_to_dict(payoff),
+    }
 
 
 # ======================================================================================
@@ -1415,6 +1542,25 @@ def oi_pulse(
     )
 
 
+#: the OI ladder's from/to mode (owner 2026-09-29 — "need to set from and to
+#: time because track old today"): a hard cap on the number of columns an
+#: explicit range can generate, independent of the `marks` query cap — a
+#: narrow step over a wide range (e.g. 1m over the whole session) could
+#: otherwise silently ask for hundreds of columns.
+_LADDER_RANGE_MAX_MARKS = 50
+
+
+def _parse_hhmm(value: str) -> object:
+    """ "HH:MM" (24h) -> `datetime.time`. Raises ``ValueError`` (caught by the
+    router as a 422) on anything else — never guesses a partial/odd format."""
+    from datetime import datetime as _dt
+
+    try:
+        return _dt.strptime(value, "%H:%M").time()
+    except ValueError:
+        raise ValueError(f"'{value}' is not a valid HH:MM time") from None
+
+
 def oi_ladder(
     db: Session,
     underlying_id: int,
@@ -1423,6 +1569,8 @@ def oi_ladder(
     step_min: int = 1,
     window_up: int | None = 6,
     window_down: int | None = 6,
+    from_time: str | None = None,
+    to_time: str | None = None,
     provider: str | None = None,
 ):
     """Per-strike CE/PE OI-change ladder across ``marks`` recent
@@ -1431,12 +1579,26 @@ def oi_ladder(
     column before it**, not a snapshot (owner: "OI Delta only that time
     change only ... like this one more display option in LTP Trace" / OI
     movers). Options only; near expiry only (same resolution as
-    ``oi_pulse``). ``None`` if the underlying has no options / no spot."""
+    ``oi_pulse``). ``None`` if the underlying has no options / no spot.
+
+    ``from_time``/``to_time`` (owner 2026-09-29 — "need to set from and to
+    time because track old today"): both "HH:MM" (24h, IST), given together
+    or not at all. When given, they replace the default "``marks`` recent
+    columns ending now" anchor with columns spaced ``step_min`` apart across
+    that explicit window of **today's** session (``marks`` is then ignored —
+    the column count is derived from the range/step instead); ``to_time`` in
+    the future is clamped to now/session close, same as the default mode.
+    Raises ``ValueError`` (the router turns this into a 422) on a bad format,
+    ``from_time >= to_time``, or a range/step combination that would produce
+    more than ``_LADDER_RANGE_MAX_MARKS`` columns."""
     from datetime import datetime as _dt
 
     from analytical_core.options import OiLegSeries, build_oi_ladder
     from app.config import get_settings
     from app.ingestion.session import IST, nse_session_window, trading_date_of
+
+    if (from_time is None) != (to_time is None):
+        raise ValueError("from_time and to_time must be given together")
 
     under = db.get(m.Instrument, underlying_id)
     if under is None:
@@ -1477,7 +1639,28 @@ def oi_ladder(
     spot = float(spot_row)
 
     window = nse_session_window(trading_date_of(now.astimezone(IST)))
-    session_open = min(window.open_utc, now - timedelta(hours=1))
+    step = timedelta(minutes=max(1, int(step_min)))
+    last_mark_default = min(now, window.close_utc)
+
+    if from_time is not None:
+        session_date = trading_date_of(now.astimezone(IST))
+        from_t, to_t = _parse_hhmm(from_time), _parse_hhmm(to_time)
+        from_dt = _dt.combine(session_date, from_t, tzinfo=IST).astimezone(UTC)
+        to_dt = min(_dt.combine(session_date, to_t, tzinfo=IST).astimezone(UTC), last_mark_default)
+        if from_dt >= to_dt:
+            raise ValueError("from_time must be before to_time")
+        n_marks = int((to_dt - from_dt) / step) + 1
+        if n_marks > _LADDER_RANGE_MAX_MARKS:
+            raise ValueError(
+                f"from_time/to_time at step_min={step_min} would produce {n_marks} columns "
+                f"(max {_LADDER_RANGE_MAX_MARKS}) — narrow the range or widen the step"
+            )
+        mark_times = tuple(from_dt + step * i for i in range(n_marks))
+    else:
+        n_marks = max(2, int(marks))
+        mark_times = tuple(last_mark_default - step * i for i in range(n_marks - 1, -1, -1))
+
+    session_open = min(window.open_utc, now - timedelta(hours=1), mark_times[0])
 
     oi_series: dict[int, list[tuple]] = {i: [] for i in opt_ids}
     for iid, ts, oi in db.execute(
@@ -1516,11 +1699,6 @@ def oi_ladder(
         for iid, strike, otype in opts
         if strike is not None
     ]
-
-    n_marks = max(2, int(marks))
-    step = timedelta(minutes=max(1, int(step_min)))
-    last_mark = min(now, window.close_utc)
-    mark_times = tuple(last_mark - step * i for i in range(n_marks - 1, -1, -1))
 
     # the underlying's own LTP at/before each mark — column-header hover
     # context only (owner: "mouse hover can we show price"), same lookup
@@ -2698,6 +2876,130 @@ _KEY_LEVEL_SESS_SQL = """
 """
 
 
+def _vwap_from_rows(rows: list) -> float | None:
+    """Volume-weighted typical price ((H+L+C)/3) over ``(high, low, close, volume)``
+    rows — the pure arithmetic core of `_session_vwap`, pulled out as its own
+    function so it's directly unit-testable without a DB or session-time
+    concerns (`tests/test_key_levels.py`). A zero/negative-volume row is
+    skipped, not treated as a zero-weighted price; ``None`` when no row has
+    any usable volume."""
+    tv = vv = 0.0
+    for h, lo, c, v in rows:
+        vol = float(v)
+        if vol <= 0:
+            continue
+        tv += ((float(h) + float(lo) + float(c)) / 3.0) * vol
+        vv += vol
+    return None if vv <= 0 else tv / vv
+
+
+def _session_vwap(db: Session, instrument_id: int, instrument_type) -> dict:
+    """Today's running session VWAP (owner — "vwap"), for the Key Levels
+    ladder. Volume-weighted typical price over the instrument's own M5 bars
+    since today's session open (decision 4 — M1 is an ingestion source
+    only, M5 is the finest analysis grid) — the weighting itself is
+    `_vwap_from_rows`. An INDEX carries no genuine traded volume (bars
+    report `volume=0`), so it borrows the nearest linked FUTURE contract's
+    own M5 bars/volume for today — the same precedent as the Market Profile
+    Volume Profile borrow (owner-authorised 2026-09-17), disclosed via
+    `vwap_source` / `vwap_source_contract_key` and never presented as the
+    index's own. ``vwap: None`` when no session bars with real volume are
+    available at all (e.g. before the session's first M5 bar closes)."""
+    from app.ingestion.session import IST, nse_session_window, trading_date_of
+
+    now = datetime.now(tz=_utc())
+    session_open = nse_session_window(trading_date_of(now.astimezone(IST))).open_utc
+
+    def _load(iid: int) -> list:
+        return db.execute(
+            select(m.OhlcvBar.high, m.OhlcvBar.low, m.OhlcvBar.close, m.OhlcvBar.volume)
+            .where(
+                m.OhlcvBar.instrument_id == iid,
+                m.OhlcvBar.timeframe == Timeframe.M5,
+                m.OhlcvBar.ts >= session_open,
+            )
+            .order_by(m.OhlcvBar.ts.asc())
+        ).all()
+
+    own = _vwap_from_rows(_load(instrument_id))
+    if own is not None:
+        return {"vwap": round(own, 2), "vwap_source": None, "vwap_source_contract_key": None}
+
+    if instrument_type == InstrumentType.INDEX:
+        futures = db.execute(
+            select(m.Instrument.id, m.Instrument.contract_key, m.Instrument.expiry_date)
+            .where(
+                m.Instrument.instrument_type == InstrumentType.FUTURE,
+                m.Instrument.underlying_id == instrument_id,
+                m.Instrument.expiry_date.is_not(None),
+            )
+            .order_by(m.Instrument.expiry_date.asc())
+        ).all()
+        if futures:
+            today = trading_date_of(now.astimezone(IST))
+            near = next((f for f in futures if f.expiry_date >= today), futures[0])
+            borrowed = _vwap_from_rows(_load(near.id))
+            if borrowed is not None:
+                return {
+                    "vwap": round(borrowed, 2),
+                    "vwap_source": "FUTURE",
+                    "vwap_source_contract_key": near.contract_key,
+                }
+
+    return {"vwap": None, "vwap_source": None, "vwap_source_contract_key": None}
+
+
+def _ema7_m15(db: Session, instrument_id: int, instrument_type) -> float | None:
+    """7-period EMA on the M15 series, for the Key Levels ladder (owner —
+    "7EMA 15 min add"). Reuses the pure `golden_cross()` MA machinery via
+    `overrides` (same convention as the grid's own `ema_fast`/`ema_slow`),
+    reading only the fast value — no cross-state, no slow MA is meaningful
+    here, `slow_period` is overridden just enough (8) to satisfy the
+    function's own `n >= slow_period + 1` bar-count gate. `None` when there
+    aren't enough M15 bars yet, or the instrument type is dated and
+    `golden_cross`'s own `enable_for_dated` stays off (unchanged here)."""
+    from analytical_core.enums import Timeframe
+    from analytical_core.indicators import golden_cross
+    from analytical_core.series import OHLCVSeries
+
+    bars = db.execute(
+        select(
+            m.OhlcvBar.ts,
+            m.OhlcvBar.open,
+            m.OhlcvBar.high,
+            m.OhlcvBar.low,
+            m.OhlcvBar.close,
+            m.OhlcvBar.volume,
+            m.OhlcvBar.is_final,
+        )
+        .where(m.OhlcvBar.instrument_id == instrument_id, m.OhlcvBar.timeframe == Timeframe.M15)
+        .order_by(m.OhlcvBar.ts.desc())
+        .limit(300)
+    ).all()
+    if not bars:
+        return None
+    bars = list(reversed(bars))
+    series = OHLCVSeries(
+        timeframe=Timeframe.M15,
+        ts=tuple(b.ts.astimezone(_utc()) for b in bars),
+        open=tuple(float(b.open) for b in bars),
+        high=tuple(float(b.high) for b in bars),
+        low=tuple(float(b.low) for b in bars),
+        close=tuple(float(b.close) for b in bars),
+        volume=tuple(int(b.volume) for b in bars),
+        is_final=tuple(bool(b.is_final) for b in bars),
+        expected_grid_len=len(bars),
+    )
+    res = golden_cross(
+        series,
+        instrument_type=instrument_type,
+        overrides={"ma_type": "EMA", "fast_period": 7, "slow_period": 8},
+    )
+    if res.status.value != "OK":
+        return None
+    return res.values["fast"]
+
+
 def key_levels(
     db: Session,
     instrument_id: int,
@@ -2787,7 +3089,13 @@ def key_levels(
         bands=Bands(*b3),
         recent=recent or None,
     )
-    return {"instrument_id": instrument_id, "contract_key": inst.contract_key, **_dc_asdict(view)}
+    return {
+        "instrument_id": instrument_id,
+        "contract_key": inst.contract_key,
+        **_dc_asdict(view),
+        "ema7_m15": _ema7_m15(db, instrument_id, inst.instrument_type),
+        **_session_vwap(db, instrument_id, inst.instrument_type),
+    }
 
 
 # ======================================================================================
@@ -3172,6 +3480,52 @@ def _fold_m5_to_m30(m5_rows: list[_GBar]) -> list[_GBar]:
 
     by_date: dict[Any, list[_GBar]] = {}
     for r in m5_rows:
+        by_date.setdefault(trading_date_of(r.ts), []).append(r)
+
+    out: list[_GBar] = []
+    for tdate in sorted(by_date):
+        win = nse_session_window(tdate)
+        slots: dict[int, list[_GBar]] = {}
+        for r in by_date[tdate]:
+            if not win.contains(r.ts):
+                continue
+            slots.setdefault(int((r.ts - win.open_utc) // step), []).append(r)
+        for idx in sorted(slots):
+            kids = sorted(slots[idx], key=lambda x: x.ts)
+            start = win.open_utc + idx * step
+            end = min(start + step, win.close_utc)
+            out.append(
+                _GBar(
+                    ts=start,
+                    open=kids[0].open,
+                    high=max(k.high for k in kids),
+                    low=min(k.low for k in kids),
+                    close=kids[-1].close,
+                    volume=sum(k.volume for k in kids),
+                    is_final=all(k.is_final for k in kids) and now >= end + grace,
+                )
+            )
+    return out
+
+
+def _fold_h1_to_h4(h1_rows: list[_GBar]) -> list[_GBar]:
+    """Session-open-anchored 4-hour fold of ascending H1 rows (same
+    convention as `_fold_m5_to_m30`, just a 4h step) — there is no native H4
+    timeframe anywhere in this app (docs/04 decision 4: 5m/15m/1h/1D only),
+    so this is a read-time-only fold, same as M30. The ~6h15m NSE session
+    means this yields two H4 "candles" a day: 09:15-13:15 and the ~2h15m
+    remainder 13:15-15:30 (owner — structure-grid request for "5,15,30,1h
+    4h 1Day", docs/05 §9h)."""
+    from app.ingestion.session import nse_session_window, trading_date_of
+
+    if not h1_rows:
+        return []
+    step = timedelta(hours=4)
+    grace = timedelta(seconds=90)
+    now = datetime.now(tz=_utc())
+
+    by_date: dict[Any, list[_GBar]] = {}
+    for r in h1_rows:
         by_date.setdefault(trading_date_of(r.ts), []).append(r)
 
     out: list[_GBar] = []
@@ -3813,6 +4167,159 @@ def crt_grid(db: Session, instrument_id: int):
         "generated_at": datetime.now(tz=_utc()).isoformat(),
         "columns": columns,
         "crt_grid_version": CRT_VERSION,
+    }
+
+
+# ======================================================================================
+# Market structure — HH/HL/LH/LL + Change of Character (COC) / Change of
+# Structure (COS) (docs/07 §4.25, docs/05 §9h)
+
+_STRUCTURE_GRID_TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4", "D1")
+# M5/H1 are loaded generously since each also *feeds* a fold (M30 from M5,
+# H4 from H1) — scan_structure itself trims to the tail `scan_bars` it
+# actually needs, so over-loading the raw feeder is cheap and simple rather
+# than sizing each load to the fold ratio precisely.
+_STRUCTURE_GRID_LOAD = {"M5": 1200, "M15": 300, "H1": 500, "D1": 300}
+_STRUCTURE_SCAN_PARAMS = {"scan_bars": 120}
+
+
+def _structure_event_dc(e) -> dict | None:
+    if e is None:
+        return None
+    return {
+        "kind": e.kind,
+        "direction": e.direction,
+        "ts": e.ts,
+        "level": e.level,
+        "price": e.price,
+    }
+
+
+def _structure_swing_dc(s) -> dict:
+    return {"kind": s.kind, "price": s.price, "ts": s.ts, "label": s.label}
+
+
+def _structure_grid_column(tf: str, bars: list) -> dict:
+    from analytical_core.structure import scan_structure
+
+    col: dict[str, Any] = {
+        "timeframe": tf,
+        "status": "INSUFFICIENT_DATA",
+        "as_of_ts": None,
+        "reason": None,
+        "read": None,
+    }
+    if len(bars) < 20:
+        col["reason"] = "no bars ingested for this timeframe"
+        return col
+    read = scan_structure(
+        [b.high for b in bars],
+        [b.low for b in bars],
+        [b.close for b in bars],
+        ts=[b.ts.astimezone(_utc()).isoformat() for b in bars],
+        params=_STRUCTURE_SCAN_PARAMS,
+    )
+    if read is None:
+        col["reason"] = "not enough bars for even one classified swing of each side"
+        return col
+    col["status"] = "OK"
+    col["as_of_ts"] = bars[-1].ts.astimezone(_utc()).isoformat()
+    col["read"] = {
+        "bias": read.bias,
+        "pending_coc": read.pending_coc,
+        "pending_coc_ts": read.pending_coc_ts,
+        "last_hh": read.last_hh,
+        "last_hl": read.last_hl,
+        "last_lh": read.last_lh,
+        "last_ll": read.last_ll,
+        "last_event": _structure_event_dc(read.last_event),
+        "events": [_structure_event_dc(e) for e in read.events],
+        "swings": [_structure_swing_dc(s) for s in read.swings],
+        "last_price": read.last_price,
+        "last_ts": read.last_ts,
+        "bars_scanned": read.bars_scanned,
+    }
+    return col
+
+
+def structure_grid(db: Session, instrument_id: int):
+    """HH/HL/LH/LL swing structure + COC/COS for 5m / 15m / 30m / 1h / 4h / 1D
+    (docs/05 §9h, owner-pasted algorithm 2026-10-07). Pure scan in
+    `analytical_core.structure`, computed on read, not persisted, not
+    scored. 30m folded from 5m, 4h folded from 1h (neither is a native
+    timeframe — docs/04 decision 4). INDEX + FUTURE only. Returns ``None``
+    on an unknown id."""
+    from analytical_core.enums import InstrumentType, Timeframe
+    from analytical_core.structure import STRUCTURE_VERSION
+
+    inst = get_instrument(db, instrument_id)
+    if inst is None:
+        return None
+    applicable = inst.instrument_type in (InstrumentType.INDEX, InstrumentType.FUTURE)
+
+    def _load(tf: Timeframe, limit: int) -> list[_GBar]:
+        rows = db.execute(
+            select(
+                m.OhlcvBar.ts,
+                m.OhlcvBar.open,
+                m.OhlcvBar.high,
+                m.OhlcvBar.low,
+                m.OhlcvBar.close,
+                m.OhlcvBar.volume,
+                m.OhlcvBar.is_final,
+            )
+            .where(
+                m.OhlcvBar.instrument_id == instrument_id,
+                m.OhlcvBar.timeframe == tf,
+            )
+            .order_by(m.OhlcvBar.ts.desc())
+            .limit(limit)
+        ).all()
+        return [
+            _GBar(
+                ts=r.ts,
+                open=float(r.open),
+                high=float(r.high),
+                low=float(r.low),
+                close=float(r.close),
+                volume=int(r.volume),
+                is_final=bool(r.is_final),
+            )
+            for r in reversed(rows)
+        ]
+
+    m5 = _load(Timeframe.M5, _STRUCTURE_GRID_LOAD["M5"]) if applicable else []
+    h1 = _load(Timeframe.H1, _STRUCTURE_GRID_LOAD["H1"]) if applicable else []
+    columns: list[dict] = []
+    for tf in _STRUCTURE_GRID_TIMEFRAMES:
+        if not applicable:
+            columns.append(
+                {
+                    **_structure_grid_column(tf, []),
+                    "status": "NOT_APPLICABLE",
+                    "reason": "Market structure runs on INDEX / FUTURE only (docs/04 §4)",
+                }
+            )
+            continue
+        if tf == "M5":
+            bars = m5
+        elif tf == "M30":
+            bars = _fold_m5_to_m30(m5)
+        elif tf == "H1":
+            bars = h1
+        elif tf == "H4":
+            bars = _fold_h1_to_h4(h1)
+        else:
+            bars = _load(Timeframe(tf), _STRUCTURE_GRID_LOAD[tf])
+        columns.append(_structure_grid_column(tf, bars))
+
+    return {
+        "instrument_id": instrument_id,
+        "contract_key": inst.contract_key,
+        "instrument_type": inst.instrument_type.value,
+        "generated_at": datetime.now(tz=_utc()).isoformat(),
+        "columns": columns,
+        "structure_version": STRUCTURE_VERSION,
     }
 
 

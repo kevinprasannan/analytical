@@ -118,9 +118,53 @@ def test_run_catch_up_fills_gap_then_is_noop(session):
     assert rep.dates == 4  # Apr 2,3,4,5 (all weekdays)
     assert rep.first == date(2024, 4, 2) and rep.last == date(2024, 4, 5)
     n_days = session.execute(
-        text("select count(*) from astro_days where as_of_date between '2024-04-01' and '2024-04-05'")
+        text(
+            "select count(*) from astro_days where as_of_date between '2024-04-01' and '2024-04-05'"
+        )
     ).scalar_one()
     assert n_days == 5
 
     again = run_catch_up(session, today=date(2024, 4, 5))
     assert again.dates == 0  # already current — no-op
+
+
+def test_run_catch_up_applies_forward_buffer_on_the_live_path(session, monkeypatch):
+    """owner — "astro data till oct 1 only ... need to run next one day": the
+    unmocked (no explicit `today=`) path should build a few calendar days *past*
+    real "today" too, not just through it, so the dataset never runs dry."""
+    from app.astro import daily as daily_mod
+    from app.config import get_settings
+
+    bf.build(
+        session,
+        start=date(2024, 4, 1),
+        end=date(2024, 4, 1),
+        latitude=19.07609,
+        longitude=72.877426,
+    )
+    monkeypatch.setattr(daily_mod, "today_ist", lambda: date(2024, 4, 1))
+    settings = get_settings().model_copy(update={"astro_forward_buffer_days": 3})
+
+    rep = daily_mod.run_catch_up(session, settings=settings)
+    # Apr 1 (Mon) .. Apr 4 (Thu) = today + 3 calendar days, all weekdays
+    assert rep.last == date(2024, 4, 4)
+
+    # calling again with the same fake "today" is a no-op — already built ahead
+    again = daily_mod.run_catch_up(session, settings=settings)
+    assert again.dates == 0
+
+
+def test_run_catch_up_explicit_today_override_ignores_the_buffer(session):
+    """An explicit `today=` (tests, `analytical-astro build`) must stay exact —
+    no forward buffer — even though the setting defaults to a non-zero value."""
+    from app.astro.daily import run_catch_up
+
+    bf.build(
+        session,
+        start=date(2024, 4, 30),
+        end=date(2024, 4, 30),
+        latitude=19.07609,
+        longitude=72.877426,
+    )
+    rep = run_catch_up(session, today=date(2024, 5, 1))
+    assert rep.last == date(2024, 5, 1)  # not date(2024, 5, 1) + buffer_days

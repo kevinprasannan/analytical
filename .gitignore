@@ -89,3 +89,9 @@ desktop.ini
 .cache/
 tmp/
 scratch/
+
+# ---- share tunnel binary (scripts/share.ps1) ----
+tools/
+
+# ---- regenerable gold CSVs (backend/scripts/fetch_gold.py) ----
+backend/data/gold/

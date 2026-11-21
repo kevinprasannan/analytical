@@ -20,6 +20,11 @@ router = APIRouter(prefix="/api/v1", tags=["oi-movers"])
 
 _MONEYNESS = {"DEEP_ITM", "ITM", "ATM", "OTM", "DEEP_OTM"}
 _TIME_BANDS = (1, 3, 5, 10, 15)
+# the OI ladder's own step sizes — split out from _TIME_BANDS (owner — "step 1m 3m 5m 10m 15m
+# need to ad 30 min and 1 hr"): the request named the ladder's "step" control specifically, not
+# the unrelated "recent band" (time_band, Movers tab) that happens to share the same values
+# today, so this widens only the ladder rather than silently widening that other endpoint too.
+_LADDER_STEPS = (1, 3, 5, 10, 15, 30, 60)
 _OPTION_TYPES = {"CE", "PE"}
 
 
@@ -72,22 +77,45 @@ def oi_mover_ltp_trace(
 @router.get("/instruments/{underlying_id}/oi-ladder", response_model=OiLadderResponse)
 def oi_ladder(
     underlying_id: int,
-    marks: int = Query(3, ge=2, le=8, description="number of time columns"),
-    step_min: int = Query(1, description="minutes between columns: 1 | 3 | 5 | 10 | 15"),
+    # owner — "Big OI movers ... scroll view 25 columns check": 25 marks at a 15m step
+    # spans the whole 375-minute NSE session in one ladder; raised from 8 (the table's own
+    # `overflow-x-auto` wrapper already handles a wider table, this just allows requesting one).
+    marks: int = Query(
+        3,
+        ge=2,
+        le=30,
+        description="number of time columns (ignored if " "from_time/to_time are given)",
+    ),
+    step_min: int = Query(1, description="minutes between columns: 1 | 3 | 5 | 10 | 15 | 30 | 60"),
     window_up: int = Query(6, ge=0, le=50, description="strikes above ATM to include"),
     window_down: int = Query(6, ge=0, le=50, description="strikes below ATM to include"),
+    from_time: str | None = Query(
+        None,
+        description="HH:MM (24h, IST) — start of an explicit window into today's session; "
+        "requires to_time (owner: 'need to set from and to time because track old today')",
+    ),
+    to_time: str | None = Query(
+        None, description="HH:MM (24h, IST) — end of the window; requires from_time"
+    ),
     db: Session = Depends(get_db),
 ) -> OiLadderResponse:
-    if step_min not in _TIME_BANDS:
-        raise ApiError(422, "Unprocessable Entity", f"step_min must be one of {list(_TIME_BANDS)}")
-    res = services.oi_ladder(
-        db,
-        underlying_id,
-        marks=marks,
-        step_min=step_min,
-        window_up=window_up,
-        window_down=window_down,
-    )
+    if step_min not in _LADDER_STEPS:
+        raise ApiError(
+            422, "Unprocessable Entity", f"step_min must be one of {list(_LADDER_STEPS)}"
+        )
+    try:
+        res = services.oi_ladder(
+            db,
+            underlying_id,
+            marks=marks,
+            step_min=step_min,
+            window_up=window_up,
+            window_down=window_down,
+            from_time=from_time,
+            to_time=to_time,
+        )
+    except ValueError as exc:
+        raise ApiError(422, "Unprocessable Entity", str(exc)) from exc
     if res is None:
         raise not_found("oi ladder (no option instruments / no spot for this underlying)")
     return OiLadderResponse.model_validate(res)

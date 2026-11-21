@@ -35,6 +35,229 @@ class AstroStudyResponse(BaseModel):
     by_paksha: list[StudyBucket] = Field(default_factory=list)
 
 
+class TransitDayRow(BaseModel):
+    """One individual matching day behind `selected` (owner 2026-09-20:
+    "the same planet transit day wise need ... if i do day wise its should
+    come") — additive alongside the aggregate `selected` bucket."""
+
+    d: str  # ISO date
+    open: float  # that day's session open price
+    ret: float  # % close-to-close
+    range: float  # % (high-low)/prior close
+    rashi: str
+    nakshatra: str
+    retrograde: bool
+
+
+class TransitStudyResponse(BaseModel):
+    """Planet-transit x market cross-check (docs/13 §5, owner: "select Planet
+    saturn and select place meenam and Revathi that period market ?").
+    Buckets every trading day by the chosen graha's rashi/nakshatra/
+    retrograde state that day (from `astro_positions`); `selected` ANDs
+    whichever of `rashi`/`nakshatra`/`retrograde` was asked for — `None`
+    when nothing was given, or the combination never occurred in this
+    underlying's D1 history."""
+
+    body: str  # SUN | MOON | MARS | MERCURY | JUPITER | VENUS | SATURN | RAHU | KETU
+    underlying: str
+    first: str  # ISO date
+    last: str
+    n_days: int
+    baseline: StudyBucket
+    by_rashi: list[StudyBucket] = Field(default_factory=list)
+    by_nakshatra: list[StudyBucket] = Field(default_factory=list)
+    by_retrograde: list[StudyBucket] = Field(default_factory=list)
+    selected: StudyBucket | None = None
+    selected_days: list[TransitDayRow] = Field(default_factory=list)
+    selected_rashi: str | None = None
+    selected_nakshatra: str | None = None
+    selected_retrograde: bool | None = None
+
+
+class TransitDayLogResponse(BaseModel):
+    """The individual days behind a Planet-transit read, as a full sortable
+    paginated day log (owner 2026-09-20: "i m not able to seen i need day
+    log like planet transit") — same rashi/nakshatra/retrograde filters as
+    `TransitStudyResponse.selected`, but `[]` filters return **every** day
+    for the graha (like Day log's own "All days"), not gated behind picking
+    a filter first."""
+
+    body: str
+    underlying: str
+    first: str | None = None  # first date in the filtered set
+    last: str | None = None
+    total: int  # matching days (before pagination)
+    limit: int
+    offset: int
+    sort: str
+    filters: dict[str, str] = Field(default_factory=dict)
+    summary: StudyBucket  # descriptive stats over the whole filtered set
+    items: list[TransitDayRow] = Field(default_factory=list)
+
+
+class MoonLordDayRow(BaseModel):
+    """One trading day's Moon-nakshatra-lord read (owner — "Moon, Moon
+    Nakshatra, Moon Nakshatra lord, [lord's] current place and market that
+    day value ... retro also need and power like neesam utcham"): the
+    Moon's own rashi/nakshatra that day, its nakshatra's ruling graha (the
+    Vimshottari lord), *that lord's own* placement the same day, and the
+    day's market move."""
+
+    d: str  # ISO date
+    open: float  # that day's session open price
+    ret: float  # % close-to-close
+    range: float  # % (high-low)/prior close
+    moon_rashi: str
+    moon_nakshatra: str
+    moon_pada: int
+    lord: str  # the nakshatra's ruling graha
+    lord_rashi: str  # that graha's own current placement, same day
+    lord_retrograde: bool
+    # exalted/debilitated/moolatrikona/own/friend/neutral/enemy; null for Rahu/Ketu
+    lord_dignity: str | None = None
+    # 1-12: the lord's house counted with the Moon's own rashi as house 1
+    # (owner — "add relation moon is 1 moon lor place no in that")
+    relation: int
+    # the ruler of the Moon's own RASHI (sign) — a different classical concept
+    # from `lord` above (ruler of its nakshatra/lunar mansion)
+    house_lord: str
+    house_lord_rashi: str  # that graha's own current placement, same day
+    # one level deeper (owner — "add lord naksathira and naksathira lord
+    # place and house"): the lord graha's own nakshatra, and *that*
+    # nakshatra's own ruling graha + place + house — the same nakshatra-lord
+    # idea applied again, rebased onto the lord instead of the Moon
+    lord_nakshatra: str
+    sub_lord: str
+    sub_lord_rashi: str
+    sub_relation: int  # 1-12: sub_lord's house counted with the lord's own rashi as house 1
+    # Lagna (owner — "moon naksatra lord add lagna/lagna releation on green
+    # color/Moon relation black color"): the day's Lagna rashi (from
+    # astro_days, not a graha) + the lord's house counted with the Lagna's
+    # own rashi as house 1 — a third reference point alongside Moon (`relation`)
+    # and the lord itself (`sub_relation`)
+    lagna_rashi: str
+    lagna_relation: int
+
+
+class MoonLordDayLogResponse(BaseModel):
+    underlying: str
+    first: str | None = None
+    last: str | None = None
+    total: int
+    limit: int
+    offset: int
+    sort: str
+    filters: dict[str, str] = Field(default_factory=dict)
+    summary: StudyBucket
+    items: list[MoonLordDayRow] = Field(default_factory=list)
+
+
+class MultiTransitLeg(BaseModel):
+    """One graha's filter within a multi-planet transit query — rashi/
+    nakshatra/retrograde each default to "any" when omitted."""
+
+    body: str
+    rashi: str | None = None
+    nakshatra: str | None = None
+    retrograde: bool | None = None
+
+
+class TransitPosition(BaseModel):
+    """One leg's *resolved* position on a matching day (as opposed to
+    `MultiTransitLeg`, which is the filter that was asked for)."""
+
+    body: str
+    rashi: str
+    nakshatra: str
+    retrograde: bool
+
+
+class MultiTransitDayRow(BaseModel):
+    d: str  # ISO date
+    open: float
+    ret: float  # % close-to-close
+    range: float  # % (high-low)/prior close
+    positions: list[TransitPosition] = Field(default_factory=list)
+
+
+class MultiTransitStudyResponse(BaseModel):
+    """AND-intersection across **multiple** grahas at once (owner
+    2026-09-20: "planet rasi naksathiram retrogate like need to add more
+    filter default any anny like .. example saturn meenam rahu kumbam
+    like") — e.g. days Saturn sat in Meena *and* Rahu sat in Kumbha at
+    once. Same day-log envelope as `TransitDayLogResponse`, except each
+    `items` row carries a `positions` list (one per leg) instead of a
+    single rashi/nakshatra/retrograde."""
+
+    underlying: str
+    first: str | None = None
+    last: str | None = None
+    total: int
+    limit: int
+    offset: int
+    sort: str
+    legs: list[MultiTransitLeg] = Field(default_factory=list)
+    summary: StudyBucket
+    items: list[MultiTransitDayRow] = Field(default_factory=list)
+
+
+class PeriodOhlc(BaseModel):
+    """Open/high/low/close aggregated over one subset of days within a
+    `TransitPeriod` (its direct days, or its retrograde days). `start`/
+    `end` (owner 2026-09-20: "two row there but i need second row date
+    period need") are that subset's own first/last matching day — not
+    necessarily the same as the parent period's own start/end, since e.g.
+    a retrograde loop midway through a stay means the direct days span
+    both before *and* after it."""
+
+    start: str  # ISO date
+    end: str
+    open: float
+    high: float
+    low: float
+    close: float
+
+
+class TransitPeriod(BaseModel):
+    """One contiguous run of days the graha spent in the same nakshatra,
+    split into its `direct` and `retro` OHLC (owner 2026-09-20:
+    "natchatraim Period Retro oPEN HIGH LOW CLOSE OPEN-CLOSE") — either
+    can be `null` when the period never held that state (most periods have
+    no retrograde days at all). `rashis`/`padas` (owner 2026-09-20: "add
+    rasi and padam filter") are the distinct rashi/pada values seen across
+    the period's days — usually one of each, but a nakshatra straddling a
+    rashi boundary (or a long enough stay to advance through more than one
+    pada) can genuinely show more than one."""
+
+    nakshatra: str
+    start: str  # ISO date
+    end: str
+    days: int
+    rashis: list[str] = Field(default_factory=list)
+    padas: list[int] = Field(default_factory=list)
+    direct: PeriodOhlc | None = None
+    retro: PeriodOhlc | None = None
+
+
+class TransitPeriodsResponse(BaseModel):
+    """Nakshatra-stay periods for one graha (owner 2026-09-20: "i need
+    aggregate the continuos period like select planet natchatram example
+    planet if select natcharam group by day1 to day70 low high needed
+    group by natchatram their low and high if retrogate is there add also
+    that period low and high needed") — one row per unbroken run of days
+    in the same nakshatra, each split into a direct-days and a
+    retrograde-days OHLC aggregate."""
+
+    body: str
+    underlying: str
+    total: int  # period count (before pagination)
+    limit: int
+    offset: int
+    sort: str
+    group_by: str = "nakshatra"  # nakshatra | pada (owner 2026-09-21: "period also pada wise")
+    items: list[TransitPeriod] = Field(default_factory=list)
+
+
 class DayLogRow(BaseModel):
     d: str  # ISO date
     month: int  # 1..12
@@ -54,6 +277,7 @@ class DayLogRow(BaseModel):
     moon_rashi: str
     moon_pada: int  # 1..4
     lagna_rashi: str
+    lagna_nakshatra: str
     sun_rashi: str
     # Moon-anchored dasha running at session open (390-min basis); null pre-2000
     dasha_lord: str | None = None
@@ -72,6 +296,129 @@ class DayLogResponse(BaseModel):
     filters: dict[str, str] = Field(default_factory=dict)
     summary: StudyBucket  # descriptive stats over the whole filtered set
     items: list[DayLogRow] = Field(default_factory=list)
+
+
+class PlanetDayPoint(BaseModel):
+    """Owner — "Lagna (Tula) (Venus) (sevai)(Chitra 6.25) ... like this need
+    all planet": rashi / rashi-lord / nakshatra / nakshatra-lord / degree
+    **within the sign** (0-30, not within the nakshatra — confirmed against
+    the live DB before building) for one graha or the Lagna."""
+
+    rashi: str
+    rashi_lord: str
+    degree: float  # 0-30, within the rashi
+    nakshatra: str
+    nakshatra_lord: str
+    # KP (Krishnamurti Paddhati) sub lord of this point's own longitude —
+    # one level more decisive than nakshatra_lord (owner — "EACH PLANET SUB
+    # LORD NEED TO ADD ON PURPLE COLOR")
+    sub_lord: str
+    retrograde: bool | None = None  # null for the Lagna (not applicable)
+    # whole-sign house (1-12, Bhava) this point occupies counted from the
+    # Lagna's own rashi, and again from the Moon's own rashi as house 1 —
+    # both trivially 1 for that same point (owner — "lagna based position
+    # top row orange and bottom row moon based position")
+    house_from_lagna: int
+    house_from_moon: int
+    # this point's own nakshatra-lord's house (1-12), counted with the
+    # Moon's own rashi as house 1 — the same "relation" concept the Moon
+    # nakshatra-lord screen already built (docs/13 §5.1b), applied here to
+    # every point's own lord — owner: "here its Moon naksatra based another
+    # one add moon based also add" (docs/13 §5.2a)
+    lord_relation_moon: int
+    # true when this point's own rashi is one of today's Tithi Shunya
+    # Rashi(s) — owner: "add thithi soonya rasi bold black and planet bold
+    # like some color" (docs/13 §5.1c)
+    is_shoonya: bool
+    # true when this graha classically *rules* one of today's Tithi Shunya
+    # Rashi(s), even when it isn't sitting there itself — owner: "shoonya
+    # lord note in planet columns (S) or some color bold" (docs/13 §5.2a).
+    # Always false for the Lagna, which is never a rashi's ruling lord.
+    is_shoonya_lord: bool
+    # true when this point's own rashi is the Badhakadhipathi sign reckoned
+    # from the Lagna / from the Moon respectively — owner: "in the columns
+    # planet also need highlight different color" (docs/13 §5.2a)
+    is_badhaka_lagna: bool
+    is_badhaka_moon: bool
+    # same, reckoned from the Moon's own *current* nakshatra-lord's rashi —
+    # the third reference `day_detail`'s own badhaka panel already computes,
+    # deliberately deferred here until now — owner: "ADD MOON NATCHATRA LORD
+    # BASED BADHAGATHI PATH AND COUNT" (docs/13 §5.2a)
+    is_badhaka_naklord: bool
+    # fourth reference: the same chain started from the Lagna's own
+    # nakshatra instead of the Moon's — owner, walking through a worked
+    # example: "moon in purva bhadrapada so naksatra jupiter..jupiter in
+    # karka we need to take one lagna and badhagathibathi to take"
+    is_badhaka_lagna_naklord: bool
+
+
+class BadhakaAlert(BaseModel):
+    """Baadhagaadhipathi (obstruction house + its lord) reckoned from one
+    reference sign — owner: "add bathagathibathi sign & lord alert"
+    (docs/13 §5.1c)."""
+
+    reference_sign: str
+    badhaka_house: int  # 7 | 9 | 11, by the reference sign's movability
+    badhaka_sign: str
+    badhaka_lord: str
+
+
+class ShoonyaRashiLord(BaseModel):
+    """One of today's void Tithi Shunya rashis + its classical ruling
+    lord — owner: "badaga lord /shoonya lord little symbol" (docs/13
+    §5.2a)."""
+
+    rashi: str
+    lord: str
+
+
+class PlanetsDayRow(BaseModel):
+    d: str  # ISO date
+    # null for a future astro day with no D1 candle yet (owner — "ALL
+    # PLANET ADD NEXT FUTURE DATE ATLEAST 2 OR 3 DATES WITH OUT ohlc gAP")
+    open: float | None = None
+    high: float | None = None
+    low: float | None = None
+    close: float | None = None
+    gap_pct: float | None = None  # % open vs prior close — the overnight move
+    ret_pct: float | None = None  # % close-to-close
+    range_pct: float | None = None  # % (high-low)/prior close
+    tithi: int  # 1-30
+    tithi_name: str  # classical name, e.g. "Chaturdashi"
+    paksha: str  # Shukla | Krishna
+    # today's void rashi(s) + each one's ruling lord, [] on Purnima/Amavasya
+    # — owner: "badaga lord /shoonya lord little symbol" (was a bare
+    # list[str] of rashi names until the lord was added)
+    shoonya_rashis: list[ShoonyaRashiLord] = Field(default_factory=list)
+    # Baadhagaadhipathi reckoned from the Lagna and from the Moon — owner:
+    # "add bathagathibathi sign & lord alert / and add badhagathi bathi
+    # based moon sign" (docs/13 §5.1c)
+    badhaka_lagna: BadhakaAlert
+    badhaka_moon: BadhakaAlert
+    # third reference: the Moon's own current nakshatra-lord's rashi — owner:
+    # "ADD MOON NATCHATRA LORD BASED BADHAGATHI PATH AND COUNT" (docs/13 §5.2a)
+    badhaka_naklord: BadhakaAlert
+    # fourth reference: same chain, started from the Lagna's own nakshatra
+    # — owner, walking through a worked example: "moon in purva bhadrapada
+    # so naksatra jupiter..jupiter in karka we need to take one lagna and
+    # badhagathibathi to take"
+    badhaka_lagna_naklord: BadhakaAlert
+    # keyed "lagna","sun","moon","mars","mercury","jupiter","venus","saturn","rahu","ketu"
+    planets: dict[str, PlanetDayPoint]
+
+
+class PlanetsDayLogResponse(BaseModel):
+    underlying: str
+    first: str | None = None
+    last: str | None = None
+    total: int
+    limit: int
+    offset: int
+    sort: str
+    filters: dict[str, str] = Field(default_factory=dict)
+    summary: StudyBucket
+    columns: list[str] = Field(default_factory=list)  # planets[] key display order
+    items: list[PlanetsDayRow] = Field(default_factory=list)
 
 
 # -- almanac (the sky for any day, candle or not) --------------------------
@@ -176,10 +523,15 @@ class DayPlanet(BaseModel):
     degree: float
     rashi: str
     rashi_index: int
+    rashi_lord: str
     nakshatra: str
     nakshatra_index: int
     pada: int
     nakshatra_lord: str
+    # KP sub lord of this point's own longitude — the same two fields the
+    # All-planets day log's own PlanetDayPoint already has, added here so a
+    # single shared PlanetCell can render either (docs/13 §5.2a/§5.3).
+    sub_lord: str
     retrograde: bool
     speed_longitude: float | None = None
     dignity: str | None = None
@@ -207,6 +559,15 @@ class DayPlanet(BaseModel):
     changed_nakshatra: bool = False
     changed_pada: bool = False
     changed_retrograde: bool = False
+    # same four flags the All-planets day log already shows per point
+    # (docs/13 §5.2a) — owner: "need to show this row in the chart below"
+    # (the Market — intraday chart's own planet-places lane, not a new
+    # table). False for the Lagna on is_shoonya_lord (never a rashi's
+    # ruling lord); the other three apply to the Lagna too.
+    is_shoonya: bool = False
+    is_shoonya_lord: bool = False
+    is_badhaka_lagna: bool = False
+    is_badhaka_moon: bool = False
 
 
 class DayHouseGroup(BaseModel):
@@ -400,9 +761,54 @@ class KpTimelineRow(BaseModel):
 
 class KpTimelineResponse(BaseModel):
     date: str
+    # "HH:MM" IST — session start; added 2026-09-29, owner: "need opening
+    # time 09:00 & 09:15 enough" (09:00 or later)
+    start: str
     end: str  # "HH:MM" IST — session end
     level: str  # "sub" | "sub_sub" — the lord level brackets are cut on
     rows: list[KpTimelineRow] = Field(default_factory=list)  # KP-chain change brackets
+
+
+class KpLordDayPoint(KpTimelinePoint):
+    """A `KpTimelinePoint` plus a relation for **every** chain lord (owner —
+    "add kp lord day log put releation lagna and moon based", widened same
+    day — "Lagna Sign star sub syb relation needed ... i need moon based
+    all the ... lagna based all the relation"): each of
+    `sign_lord`/`star_lord`/`sub_lord`/`sub_sub_lord`'s own current rashi
+    counted with this same point's own rashi as house 1 — the
+    Moon-nakshatra-lord screen's "relation" concept, applied here to every
+    lord in the chain rather than just the sub lord."""
+
+    sign_lord_relation: int
+    star_lord_relation: int
+    sub_lord_relation: int
+    sub_sub_lord_relation: int
+
+
+class KpLordDayRow(BaseModel):
+    """One trading day's KP lord chains (owner — "in kp lord day wise needed
+    not need time ? like day log"): the fixed 09:00 IST snapshot, not an
+    intraday bracket sweep — one row, not many."""
+
+    d: str  # ISO date
+    open: float
+    ret: float  # % close-to-close
+    range: float  # % (high-low)/prior close
+    moon: KpLordDayPoint
+    lagna: KpLordDayPoint
+
+
+class KpLordDayLogResponse(BaseModel):
+    underlying: str
+    first: str | None = None
+    last: str | None = None
+    total: int
+    limit: int
+    offset: int
+    sort: str
+    filters: dict[str, str] = Field(default_factory=dict)
+    summary: StudyBucket
+    items: list[KpLordDayRow] = Field(default_factory=list)
 
 
 class MoonDasha(BaseModel):

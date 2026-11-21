@@ -224,6 +224,63 @@ class OpenInterest(Base):
     is_final: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
+class OhlcvBarArchive(Base):
+    """Cold storage for ``ohlcv_bars`` rows moved off an OPTION instrument once
+    it has rolled off ``is_tracked`` (owner 2026-09-28 — "old expiry data no
+    need to show if its much more data data need to move historical data"; a
+    live check found 874 untracked option instruments already carrying 3M+
+    live ``ohlcv_bars`` rows, dwarfing the 372 still-tracked ones). Same shape
+    as ``ohlcv_bars`` plus ``archived_at``; `app.ops.archive` moves rows here
+    and deletes them from the live table — never scored, never read by any
+    live endpoint, kept only so the history isn't lost outright."""
+
+    __tablename__ = "ohlcv_bars_archive"
+    __table_args__ = (
+        UniqueConstraint(
+            "instrument_id", "timeframe", "ts", "provider", name="bar_archive_identity"
+        ),
+    )
+
+    id: Mapped[int] = _pk()
+    instrument_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("instruments.id", ondelete="RESTRICT"), nullable=False
+    )
+    timeframe: Mapped[Timeframe] = mapped_column(pg_enum(Timeframe, "timeframe"), nullable=False)
+    ts: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    open: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    high: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    low: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    close: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    volume: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    is_final: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    archived_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class OpenInterestArchive(Base):
+    """Cold storage for ``open_interest`` rows — see ``OhlcvBarArchive``."""
+
+    __tablename__ = "open_interest_archive"
+    __table_args__ = (
+        UniqueConstraint(
+            "instrument_id", "timeframe", "ts", "provider", name="oi_archive_identity"
+        ),
+    )
+
+    id: Mapped[int] = _pk()
+    instrument_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("instruments.id", ondelete="RESTRICT"), nullable=False
+    )
+    timeframe: Mapped[Timeframe] = mapped_column(pg_enum(Timeframe, "timeframe"), nullable=False)
+    ts: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    oi: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    provider_oi_change: Mapped[int | None] = mapped_column(BigInteger)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    is_final: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    archived_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
 class OiSnapshot(Base):
     """Populated in docs/11 PV-4 branch B (snapshot OI) — the Phase-1 default."""
 
@@ -725,6 +782,154 @@ class IndexWeight(Base):
     provider_symbol: Mapped[str | None] = mapped_column(String(64))
     source: Mapped[str] = mapped_column(Text, nullable=False, server_default="seed")
     created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class FyersTrade(Base):
+    """One row per Fyers trade execution (docs/17, owner 2026-10-24 — "i have
+    fyers login i need to analysis my trade book and Charges and MTF charges
+    only"). Pulled from the Reports API's Trade History endpoint, not the
+    live Upstox MarketDataProvider — this is the owner's own account, kept
+    entirely isolated from the instrument/engine schema (no FK to
+    ``instruments``, since Fyers' own symbol strings don't necessarily match
+    this app's ``contract_key`` convention). ``product_type == "MTF"``
+    identifies a Margin Trade Funding trade — confirmed against real
+    account data 2026-10-24.
+
+    ``segment`` is the raw response field Fyers returns per trade (e.g.
+    ``10``/``11`` seen live) — confirmed live 2026-10-24 that this uses a
+    *different* code scheme from the request-side ``segment_type`` filter
+    (0 all / 1 equity / 2 equity-derivatives-"FNO" / 3 mutual funds / 4
+    currency / 5 commodity), so it cannot be decoded after the fact for an
+    equity/FNO filter. ``segment_type`` is therefore populated at sync
+    time from *which request* fetched the trade (owner — "need a filter
+    equity and FNO"), not derived from ``segment``."""
+
+    __tablename__ = "fyers_trades"
+    __table_args__ = (UniqueConstraint("trade_number", name="fyers_trades_identity"),)
+
+    id: Mapped[int] = _pk()
+    trade_number: Mapped[str] = mapped_column(String(32), nullable=False)
+    order_number: Mapped[str] = mapped_column(String(32), nullable=False)
+    exchange_order_no: Mapped[str | None] = mapped_column(String(32))
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    exchange: Mapped[int | None] = mapped_column(Integer)
+    segment: Mapped[int | None] = mapped_column(Integer)
+    segment_type: Mapped[int] = mapped_column(Integer, nullable=False)  # 1 equity | 2 FNO
+    side: Mapped[int] = mapped_column(Integer, nullable=False)  # 1 buy, -1 sell
+    product_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    traded_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    trade_price: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    trade_value: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    traded_at: Mapped[date] = mapped_column(Date, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class FyersCharge(Base):
+    """One day-wise row from Fyers' Charges Report (docs/17) — brokerage/STT/
+    GST/exchange/stamp-duty/SEBI charges. No ``symbol`` field: Fyers'
+    Charges Report is day-level, not per-trade (``app.fyers.charges`` derives
+    an *estimated* per-symbol breakdown by allocating each day's total
+    across that day's trades, never presented as Fyers' own exact figure)."""
+
+    __tablename__ = "fyers_charges"
+    __table_args__ = (
+        UniqueConstraint("trade_date", "segment_type", name="fyers_charges_identity"),
+    )
+
+    id: Mapped[int] = _pk()
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    segment_type: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    brokerage: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    transaction_charges: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    gst: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    ipft: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    sebi_toc: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    stamp_duty: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    stt: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    total: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    turnover: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class FyersLedgerEntry(Base):
+    """One row from Fyers' Ledger Report (docs/17) — every money movement
+    (deposits, withdrawals, trading charges, MTF). The API gives no row ID.
+    **Found live 2026-10-24**: ``(entry_date, running_balance)`` alone is
+    *not* unique — two genuinely different same-day entries ("Inter
+    Exchange Fund Transfer" credit 47.20, "Funds added to your trading
+    account" credit 200000) landed on the identical running balance by
+    coincidence, so the identity key was widened to the full row content.
+    Two truly distinct entries sharing every one of these fields on the
+    same day would still collide — accepted as a residual, much smaller
+    risk than the single-field key it replaced. ``is_mtf``/
+    ``is_mtf_interest`` are derived once at sync time by
+    ``app.fyers.charges.is_mtf_ledger_row`` / ``is_mtf_interest_row`` so
+    downstream reads don't re-derive them."""
+
+    __tablename__ = "fyers_ledger_entries"
+    __table_args__ = (
+        UniqueConstraint(
+            "entry_date",
+            "transaction_type",
+            "description",
+            "credit_amount",
+            "debit_amount",
+            "running_balance",
+            name="fyers_ledger_identity",
+        ),
+    )
+
+    id: Mapped[int] = _pk()
+    entry_date: Mapped[date] = mapped_column(Date, nullable=False)
+    transaction_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    credit_amount: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    debit_amount: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    running_balance: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    is_mtf: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    is_mtf_interest: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class FyersRealizedPnl(Base):
+    """One row per (close_date, symbol, segment_type) from Fyers' Realised
+    P&L Report (docs/17, owner 2026-10-24 — "add P/L and daya wise and
+    stock wise"; a deliberate reversal of this module's original "Charges
+    and MTF charges only" scope, recorded as such rather than silently
+    expanded).
+
+    This report's own response has **no date field per record** — it's
+    one row per fully-closed position for whatever ``from_date``/
+    ``to_date`` window was queried, confirmed live: querying one calendar
+    day at a time returns exactly that day's closed positions, aggregated
+    per symbol (confirmed with a real 2-closure day showing one row, not
+    two). ``close_date`` is therefore *which day was queried*, not a
+    field decoded from the response — ``app.fyers.sync`` loops one call
+    per (trade day, segment) rather than one call for the whole range,
+    using the Trade History sync of the same `sync_range` call to know
+    which days actually need a P&L lookup (a day with zero trades cannot
+    have a closed position)."""
+
+    __tablename__ = "fyers_realized_pnl"
+    __table_args__ = (
+        UniqueConstraint(
+            "close_date", "symbol", "segment_type", name="fyers_realized_pnl_identity"
+        ),
+    )
+
+    id: Mapped[int] = _pk()
+    close_date: Mapped[date] = mapped_column(Date, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    segment_type: Mapped[int] = mapped_column(Integer, nullable=False)  # 1 equity | 2 FNO
+    segment_name: Mapped[str | None] = mapped_column(String(32))
+    exchange_name: Mapped[str | None] = mapped_column(String(16))
+    buy_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    buy_rate: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    sell_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    sell_rate: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    realized_pnl: Mapped[Decimal] = mapped_column(_PRICE, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
 ALL_TABLES = tuple(Base.metadata.sorted_tables)

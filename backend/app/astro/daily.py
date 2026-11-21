@@ -99,7 +99,19 @@ def today_ist() -> date:
 
 
 def run_catch_up(session: Session, *, settings=None, today: date | None = None):
-    """Fill missing weekday astro rows from the last stored date up to ``today`` (IST).
+    """Fill missing weekday astro rows from the last stored date up to ``today`` (IST)
+    plus a small forward buffer (owner — "astro data till oct 1 only ... need to run
+    next one day"): the dataset is kept ``astro_forward_buffer_days`` calendar days
+    *ahead* of today too, not just current to today, since ephemeris/Panchang
+    positions are a deterministic astronomical computation (unlike a market bar,
+    nothing here depends on an event that hasn't happened yet — hard rule 11 is
+    about fabricating unobserved market data, not about pre-computing a calendar).
+    This keeps the Almanac's forward-looking window from running dry as real
+    "today" advances toward whatever date the dataset was last built through.
+
+    ``today``, when given explicitly, is used exactly as-is with **no** buffer
+    added — this is the test/CLI override for "pretend today is this date", not
+    the live scheduled path, so it must stay exact for deterministic assertions.
 
     Idempotent and offline — safe to call on a timer. Returns the
     :class:`~app.astro.backfill.BuildReport` (``dates == 0`` when already current).
@@ -108,7 +120,7 @@ def run_catch_up(session: Session, *, settings=None, today: date | None = None):
     from app.config import get_settings
 
     s = settings or get_settings()
-    end = today or today_ist()
+    end = today if today is not None else today_ist() + timedelta(days=s.astro_forward_buffer_days)
     last = bf.last_built_date(session)
     start = (last + timedelta(days=1)) if last else date.fromisoformat(s.astro_start_date)
     if start > end:

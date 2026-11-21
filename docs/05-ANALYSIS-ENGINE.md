@@ -829,6 +829,101 @@ context from real history, not a prediction.
 
 ---
 
+## 9h. Market structure — HH/HL/LH/LL + COC/COS (read view, owner-authorised 2026-10-07)
+
+Pure `analytical_core.structure.scan_structure` — a **read view**, not an
+engine analysis (no factor score, no `analysis_results` row, no version
+guard, enums module-local). Owner pasted a worked algorithm describing
+classic ICT/SMC market structure: swing highs/lows classified **HH / HL /
+LH / LL** against the prior swing of the same side; a bullish structure
+tracks the last **HL** — a candle **close** below it is a **Change of
+Character (COC)**, a warning the trend may be turning, not yet a confirmed
+reversal; if a **Lower High (LH)** and then a **Lower Low (LL)** follow,
+that confirms the **Change of Structure (COS)** and the tracked bias flips
+to bearish. The bearish case mirrors it exactly (close above the last LH =
+bullish COC; HL then HH = bullish COS). The owner's own notes were explicit
+on two points, both followed: (1) **close-based, not wick-based** — a wick
+alone proves nothing about where the market actually wants to trade; (2)
+**a genuine state machine**, not a naive `high > prev_high` check — swings
+only become "visible" once fractal-confirmed (`swing_lookback` bars after
+they occur), and a COC is a *pending* flag that only flips the confirmed
+`bias` once its own COS fires, matching the owner's "track last HL /
+pending reversal / confirmed shift" framing precisely rather than
+collapsing the two into one event.
+
+- **Swing detection** — the same `k`-bar-strict fractal `analytical_core.fvg`
+  already uses (`swing_lookback`, default 3) — deliberately reimplemented
+  locally rather than imported: `order_block.py`'s own swing finder uses a
+  *different* (combined-window, tie-tolerant) fractal, and the two
+  pre-existing implementations in this codebase already disagree on
+  tie-handling, so there is no single shared swing helper to reuse.
+- **Classification** — each confirmed swing is labelled against the
+  immediately-preceding swing of the *same side* (not the all-time extreme):
+  HH/LH for highs, HL/LL for lows; the very first swing of each side is
+  unlabelled (nothing to compare against yet).
+- **Bootstrap** — before any COC/COS has occurred, the initial `bias` is
+  established the same way a COS is: the first HH confirmed once an HL is
+  already on record (→ BULLISH), or the first LL once an LH is on record
+  (→ BEARISH). Until then `bias` reads `NEUTRAL`.
+- **Optional noise filter** — `min_break_atr_mult` (default `0.0`, off):
+  when set, a COC needs the close beyond the tracked level by at least that
+  many Wilder-ATR units (`close < last_HL − mult·ATR`, or the bearish
+  mirror), matching the owner's own "e.g. close > level + 0.1×ATR" example.
+  Reuses `analytical_core.indicators._common.wilder_atr` directly (the one
+  genuinely shared, general-purpose piece across both architectural
+  families in this codebase) — ATR is computed over the *full* series
+  passed in, not just the replay window, since it needs real history to
+  mean anything.
+- **Same-bar tie-break** — a swing low and a swing high can (rarely)
+  confirm on the exact same bar; LOWs are processed before HIGHs on any
+  such bar, a fixed, documented, and tested tie-break rather than depending
+  on incidental iteration order (caught and fixed during build — the first
+  draft built its confirmation schedule from two `set()`s, which gave a
+  different bootstrap/COS result run-to-run for this exact edge case before
+  the fix).
+- **Same-bar COC/COS collision fix** (found via the owner checking live
+  rendered output — "can u check thease values right i m not sure COC COS" —
+  not visually, but by re-fetching the live API response and running an
+  invariant checker against it: COC/COS must strictly alternate, no two
+  events may share the same bar): the first draft processed a bar's swing
+  confirmations *before* its own COC-check. A COS firing on bar `i` updates
+  `bias` and the tracked level (e.g. a bullish COS sets `last_hl` to the
+  just-confirmed HL — itself a lagged value, `swing_lookback` bars old); the
+  COC-check running immediately afterward, same bar, could then find that
+  bar's own close already below that newly-adopted level and fire a
+  contradictory COC in the *opposite* direction on the identical bar as the
+  COS that had just fired. Confirmed live on real NIFTY M30 data (a
+  simultaneous `COC BEARISH` + `COS BULLISH` both at the same bar). Fixed by
+  reordering each bar's processing so the COC-check runs *first*, using only
+  `bias`/tracked-level state as it stood at the end of the *previous* bar — a
+  close can only react to information knowable before it printed; any COS
+  the same bar's swing confirmations go on to fire only takes effect from
+  the *next* bar's COC-check onward. Verified against the full pytest suite,
+  local reproduction on the real M30 dataset that exposed it, a hand-built
+  minimal regression test (`test_coc_and_cos_do_not_collide_on_the_same_bar`,
+  confirmed to fail under the pre-fix ordering and pass under the fix), and
+  a live re-check across three instruments (NIFTY, BANKNIFTY, SENSEX) across
+  all six timeframes.
+
+Returns `StructureRead` — `bias`, `pending_coc` (+ its own ts), the four
+tracked levels (`last_hh`/`last_hl`/`last_lh`/`last_ll`), `last_event`, a
+capped `events` history (most-recent-first), a capped `swings` history
+(most-recent-first), `last_price`/`last_ts`, `bars_scanned`.
+`STRUCTURE_VERSION = "0.1.0"`. Exposed as
+`GET /instruments/{id}/structure-grid` (`docs/07` §4.29) over **5m / 15m /
+30m / 1h / 4h / 1D** — 30m folded from 5m (the existing session-anchored
+`_fold_m5_to_m30` convention every other grid in this app already uses) and
+**4h folded from 1h** (a genuinely new fold, `_fold_h1_to_h4`, same
+convention — there is no native H4 timeframe anywhere in this app, decision
+4 locks the engine grid to 5m/15m/1h/1D; the ~6h15m NSE session yields two
+H4 "candles" a day, 09:15–13:15 and the ~2h15m remainder). INDEX + FUTURE
+only, `NOT_APPLICABLE` on OPTION. A `StructureGridPanel` on instrument-detail,
+right after the CRT grid. Computed on read, not persisted, not scored.
+Descriptive — no bias *score*, no BUY/SELL, no entry/target/stop; COC/COS
+are a read of what the structure has already done, not a forecast.
+
+---
+
 ## 10. Market Profile (resolves H4, H5; strategic directives 5, 13)
 
 Two profile types — **TPO** and **Volume Profile** — built by separate builders
@@ -1057,8 +1152,221 @@ Bands default **per instrument** (points): `NIFTY*` → 15 / 30 / 45; `BANKNIFTY
 `KEY_LEVELS_VERSION = "0.1.0"`; enums are module-local (unregistered — a read
 view, `docs/12` untouched). Descriptive — **no bias, no BUY/SELL, no target /
 stop**. Read path: `app.api.services.key_levels`; `GET
-/instruments/{id}/key-levels` (`docs/07` §4.16); a `KeyLevelsPanel` on the
-instrument-detail screen.
+/instruments/{id}/key-levels` (`docs/07` §4.16); a `KeyLevelsPanel`, **moved
+2026-09-24 (owner — "Key levels — last 2 sessions need to be in smart view
+not instrument") onto the `/instruments/:id/smart-view` screen**, off the
+instrument-detail screen. It had been shown for every instrument type on
+detail; Smart View is currently INDEX-only (the "smart view" link on
+instrument-detail only appears for INDEX), so the panel's reach narrows to
+INDEX as a consequence of the move, not a separate decision.
+
+**Price ladder view added 2026-09-24** (owner, pasting a rough spreadsheet
+mock: a price-sorted column with `D1`/`D2` sessions colour-coded, `Current
+Price` inserted at its own spot, and coinciding levels from both sessions
+merged into one row, e.g. `Low-D0D1`). Purely a frontend re-rendering of the
+same `levels` array the panel already receives — no backend/schema change,
+no new endpoint. `KeyLevelsPanel.tsx` gained `buildLadder`/`groupByKind`
+(pure, exported for testing) + a `PriceLadder` component, rendered above the
+existing detail table: `HIGH`/`VAH`/`POC`/`VAL`/`LOW` from both sessions in
+one price-sorted compact table, `D-1` (sky) / `D-2` (violet) session tags,
+rows landing on the *exact same price* merged into a single row listing
+every `(kind, session)` there (the owner's own "Low-D0D1" example), and the
+latest price inserted as its own amber-highlighted row — landing on an
+existing level's row rather than duplicating it when they coincide exactly.
+Table-only (decision 11 — no chart, no SVG, no library). Tests:
+`tests/keyLevelsLadder.test.ts` (7, pure) — the exact-price merge, current-
+price-as-own-row, current-price-on-a-level (no duplicate row), descending
+sort, non-ladder kinds (`IB_*`) excluded, kind-grouping across sessions.
+Frontend **33/34 vitest pass** (was 26/27 — the 1 failure is the pre-existing
+unrelated `dashboard.test.tsx` MSW gap). `tsc -p` (temp config, no
+`references`) clean for this file; `vite build` clean. Live-verified on real
+NIFTY (instrument 2): 11 ladder rows rendered, correctly price-sorted with
+current price (23,431.35) inserted between VAH-D1 and POC-D1; zero console
+errors on screenshot.
+
+**Moved to Smart View same day** (owner — "Key levels — last 2 sessions need
+to be in smart view not instrument"): the whole `KeyLevelsPanel` (detail
+table + price ladder) relocated off instrument-detail onto
+`/instruments/:id/smart-view`, its import/render removed from
+`InstrumentDetail.tsx`. No component change — same `KeyLevelsPanel.tsx`,
+just rendered from a different screen. Live-verified via Playwright: 0
+matches for a "Key levels" panel on `/instruments/2`, 1 match on
+`/instruments/2/smart-view` with the same 11-row ladder rendering correctly;
+zero console errors.
+
+**Session-tag order fixed same day** (owner — "D1 D0 can u change column
+slightly move D1 then D0"): a merged row's `(kind, session)` tags — e.g. a
+`LOW` shared by both sessions at the exact same price — had been ordered by
+whichever session the API happened to list first for that price, which
+isn't necessarily `D-1` before `D-2`. `groupByKind` now sorts each group's
+`sessions` list before returning, so `D-1` always renders before `D-2`
+within a merged tag regardless of API order (the top legend already sorted
+this way, unaffected). Tests: `tests/keyLevelsLadder.test.ts` gained a
+reversed-input case (8 total, was 7) feeding `D-2` before `D-1` and
+asserting the output still comes back `D-1` first — this would have failed
+before the fix. Frontend **34/35 vitest pass**; `vite build` clean.
+
+**Redesigned to real per-session columns same day** (owner, pasting a mock
+table using literal columns per session — "Low-D0 LowD1 like this"): the
+single merged tags column from earlier the same day was replaced with a
+genuine multi-column table — **price | D-1 | D-2** — one column per session,
+each cell holding only that session's kind(s) at that price row, blank
+where the other session has nothing there, and *both* cells filled on the
+row where the two sessions coincide at the exact same price (previously a
+single merged tag combining both). `groupByKind` was removed (obsoleted by
+the redesign — confirmed nothing else in the codebase referenced it) and
+replaced with `kindsForSession(entries, session): string[]`, a plain filter
+that also covers the (rare) case of two kinds of the *same* session landing
+on one price (e.g. `HIGH` and `IB_HIGH`), joined as `"HIGH, IB HIGH"` in one
+cell. Tests: `tests/keyLevelsLadder.test.ts`'s `groupByKind` describe block
+replaced with 3 `kindsForSession` cases (filters to the right session,
+empty when that session has nothing at the row, joins multiple kinds of one
+session at one price) — still 8 total. Frontend **34/35 vitest pass**;
+`tsc -p`/`vite build` clean. Live-verified on real NIFTY: table headers
+read `price | D-1 | D-2`, 11 rows, each level correctly isolated to its own
+session's column (e.g. `23,489.00` → `HIGH` under `D-2` only, `D-1` cell
+blank), current price its own highlighted row; zero console errors.
+
+**1H/1D 50/200 MA values plotted on the same ladder same day** (owner —
+"Key levels — last 2 sessions area need plot values of 50 200 1h / 1D
+enough only that values"): two more columns, **1H MA** and **1D MA**
+(teal / orange), appended after `D-1`/`D-2` — each is a plain read of that
+timeframe's Golden Cross grid (`docs/05` §7, `docs/07` §4.19) `fast`/`slow`
+values (the 50/200-period `ma_type`, default SMA), plotted as their own row
+at their own price on the same scale as the session levels — deliberately
+just the values, no cross-state/regime/distance% (that detail stays in the
+Golden Cross panel itself, matching the owner's "enough only that values").
+`KeyLevelsPanel` now also calls `useGoldenCrossGrid` alongside
+`useKeyLevels`; `buildLadder` gained an optional third `maLevels: MaLevel[]`
+param merged into the same per-price map used for session levels (a value
+landing on an existing session-level's exact price merges into that row
+rather than adding a duplicate, same mechanism as two sessions coinciding).
+Treated as a pure enhancement, never a blocker: a slow/failed Golden Cross
+fetch, or `NOT_APPLICABLE`/`INSUFFICIENT_DATA` on a dated contract, just
+means no MA rows — the levels ladder itself renders independently either
+way. Tests: `tests/keyLevelsLadder.test.ts` gained 2 cases (10 total, was
+8) — MA values land as their own rows on the price scale, and one merges
+correctly with a session level at the same price. Frontend **36/37 vitest
+pass**; `tsc -p`/`vite build` clean. Live-verified on real NIFTY: 4 MA rows
+plotted (`H1` fast 23,335.39 / slow 23,840.10, `D1` fast 24,033.10 / slow
+24,446.13), each exactly matching the live Golden Cross panel's own values,
+correctly interleaved by price among the existing session-level rows; zero
+console errors.
+
+**7-period EMA on M15 added same day** (owner — "7EMA 15 min add"): a fifth
+ladder column, **M15 EMA** (fuchsia), a plain 7-period EMA on the 15-minute
+series — a period/timeframe combination the Golden Cross grid doesn't cover
+(that grid is fixed to the one configured `fast_period`/`slow_period`,
+50/200, across all four of its timeframes), so this is computed separately
+rather than sourced from it. New `services._ema7_m15(db, instrument_id,
+instrument_type)`: loads the instrument's own last 300 M15 bars and reuses
+the pure `golden_cross()` function's MA machinery via `overrides={"ma_type":
+"EMA", "fast_period": 7, "slow_period": 8}` — `slow_period` is overridden
+just enough (8) to satisfy `golden_cross()`'s own `n >= slow_period + 1`
+bar-count gate; only the returned `fast` value is read, the slow MA and
+cross-state are discarded. `None` when there aren't yet 8 M15 bars, or the
+instrument type is dated and `golden_cross`'s existing `enable_for_dated`
+gate stays off (unchanged) — the ladder itself is unaffected either way.
+Schema: `KeyLevelsResponse` gained `ema7_m15: float | None`. Frontend:
+`KeyLevelsPanel` reads it straight off the same `key-levels` response
+already fetched (no second query needed, unlike the 1H/1D values which do
+need the separate Golden Cross grid fetch) and folds it into the same
+`maLevels` array under a third pseudo-session, `"M15 EMA"`. Tests: new
+`tests/test_key_levels_db.py` (2, DB-marked) — the API's `ema7_m15`
+cross-checked against `analytical_core.indicators._common.ema_series` run
+directly on the real stored M15 closes (not a guessed value), and a
+delete-the-M15-bars case confirming `ema7_m15` goes `null` while the rest
+of the response (session levels) is unaffected; backend **754 pass**
+unchanged (both new tests DB-marked, skipped in this environment like
+every other DB test this session), ruff/black clean.
+`tests/keyLevelsLadder.test.ts` gained 1 case (11 total, was 10) — three MA
+pseudo-sessions coexist as distinct rows without clobbering each other.
+Frontend **37/38 vitest pass**; `tsc -p`/`vite build` clean. Live-verified
+on real NIFTY (after restarting the local API to pick up the backend
+change): `ema7_m15: 23433.8734` from a direct curl, then confirmed in the
+UI — a fifth `M15 EMA` column showing `EMA 7` at `23,433.87`, correctly
+positioned by price between VAH-D1 (23,460.00) and the current-price row
+(23,431.35); zero console errors.
+
+**CPR daily/weekly + Bollinger D1 + session VWAP added same day** (owner —
+"add cpr daily and weekly/and bollinger upper lower middle /vwap"). Three
+more additions to the same ladder, of two different kinds:
+
+- **CPR D1 / CPR W1** (lime / cyan) — the daily and weekly Central Pivot
+  Range (`TC`/`P`/`BC`), sourced entirely on the frontend from the
+  already-built Pivots feature (`docs/05` §10.13,
+  `timeframes.DAILY.current` / `timeframes.WEEKLY.current` on the existing
+  `GET /instruments/{id}/pivots` response) — no backend change, the exact
+  same reuse pattern as the 1H/1D MA columns.
+- **BB D1** (pink) — the daily Bollinger Band `upper`/`basis`/`lower`
+  (labelled `UPPER`/`MIDDLE`/`LOWER` in the ladder, matching the owner's own
+  wording), sourced from the existing scored engine analysis via `GET
+  /instruments/{id}/analyses?timeframe=D1` (`current_analysis_results` hot
+  read, hard rule 10) — again no backend change, just reading a value the
+  engine already computes and persists per cycle.
+- **VWAP** — the one genuinely new value: today's *running* session VWAP
+  (volume-weighted typical price `(H+L+C)/3`, since-session-open), which
+  nothing in the app exposed yet (the Golden Cross grid is locked to one
+  configured period pair across four fixed timeframes; Market Profile's own
+  internal `vwap_proxy` is a full-session, after-the-fact figure computed
+  only for a *completed* TPO session, never persisted, and not what a
+  trader watching an intraday VWAP line means). New
+  `services._vwap_from_rows(rows)` — pure volume-weighting arithmetic,
+  pulled out as its own top-level function specifically so it's unit-
+  testable without a DB or session-time concerns — and
+  `services._session_vwap(db, instrument_id, instrument_type)`, which loads
+  the instrument's own M5 bars since today's session open (decision 4 — M1
+  is an ingestion source only) and calls it. An INDEX carries no genuine
+  traded volume (bars report `volume=0`), so it borrows the nearest linked
+  FUTURE contract's own M5 bars/volume for today — the exact precedent
+  already established for Market Profile's Volume Profile borrow
+  (owner-authorised 2026-09-17) — disclosed via new `vwap_source` /
+  `vwap_source_contract_key` fields, never presented as the index's own.
+  `vwap`/`vwap_source`/`vwap_source_contract_key` are all `null` when there
+  isn't yet a single M5 bar with real volume today (own or borrowed).
+
+Schema: `KeyLevelsResponse` gained `vwap: float | None`, `vwap_source: str
+| None`, `vwap_source_contract_key: str | None`. Frontend: `MaLevel`
+renamed to **`ExtraLevel`** and `MA_SESSION_ORDER` to
+**`EXTRA_SESSION_ORDER`** — a deliberate rename now that the ladder plots
+more than moving averages, done in the same change rather than leaving a
+stale name (the lesson from the earlier same-day tags→columns redesign:
+check whether the *name*, not just the behaviour, still fits). `KeyLevelsPanel`
+now also calls `usePivots` and `useInstrumentAnalyses(id, "D1")` alongside
+the existing `useGoldenCrossGrid`, each purely additive — a slow/failed
+fetch from any of them just means that value's rows are absent, never
+blocks the ladder. Tests: backend — `_vwap_from_rows` gets 6 pure cases in
+new `tests/test_key_levels_vwap.py` (single-row, volume-weighted-not-plain-
+average, zero/negative volume skipped not zero-weighted, empty/all-zero →
+`None`); `tests/test_key_levels_db.py` gained 1 DB-marked case confirming
+the three `vwap*` fields are present and correctly `null` against this
+fixture (its bars are dated in the past relative to whenever the test
+actually runs, so there's genuinely no "today" session data — an honest
+assertion, not a guessed positive value). Backend **760 pass** (was 754,
++6 pure), 157 DB-marked skipped (was 156, +1); ruff/black clean. Frontend:
+`tests/keyLevelsLadder.test.ts` gained 2 cases (13 total, was 11) — CPR
+D1/W1 TC/P/BC coexist correctly, and Bollinger + VWAP coexist including a
+merge case (Bollinger `MIDDLE` landing exactly on the current-price row).
+**39/40 vitest pass**; `tsc -p`/`vite build` clean. **Caught and fixed
+before shipping:** the footnote sentence describing VWAP had a stray space
+before its period whenever `vwap_source` wasn't `"FUTURE"` (JSX's own
+whitespace-collapsing on the newline between a conditional and the
+following text) — fixed by building that whole clause as one template
+literal instead of a JSX conditional fragment. Live-verified on real
+NIFTY: 8 columns now render (`D-1`/`D-2`/`1H MA`/`1D MA`/`M15 EMA`/`CPR
+D1`/`CPR W1`/`BB D1`), CPR D1 `BC 23,387.38` / `P 23,367.92` / `TC
+23,348.46` and CPR W1 `BC 23,354.47` / `P 23,351.78` / `TC 23,349.09` both
+exactly matching a direct `/pivots` curl; BB D1 `UPPER 24,347.41` /
+`MIDDLE 23,657.28` / `LOWER 22,967.14` exactly matching a direct
+`/analyses/bollinger?timeframe=D1` curl. **VWAP itself did not appear** —
+confirmed this is correct, not a bug: the dev environment's worker isn't
+currently ingesting live bars (a pre-existing condition, not caused by this
+change — both NIFTY-INDEX's and its linked NIFTY-FUT's latest M5 bar is
+from 2026-09-23 15:15 IST, nothing for "today" yet in either), so
+`_session_vwap` correctly finds no session bars to weight and returns
+`null` rather than fabricating a value (hard rule 11) — the VWAP column
+will appear automatically once the worker resumes live ingestion, with no
+further change needed. Zero console errors throughout.
 
 ### 10.13 CPR & classic pivots — daily / weekly / monthly (`pivots.py`, owner-authorised 2026-09-08)
 
@@ -1466,6 +1774,80 @@ yet exposed on `PATCH /config` (same status as the strategy-suggestion tuning
 keys in §11.5).
 
 ---
+
+### 11.7 Manual strategy builder — payoff, booked legs, per-trade charges (`builder.py`, `docs/07` §4.13)
+
+**Owner-authorised 2026-09-21** — "option strategy builder need to develop based
+LTP buying value when store also booked option also in the payoff … when i do
+adjustment close the position then open the new position need charges … 50 flat
+for per trade, same strike booked again open mean new 50". An extension of the
+same bounded BUY/SELL exception as §11.5 (decision 15): the *user* assembles the
+legs, the engine only computes the payoff. Pure, deterministic, computed on read,
+**not persisted** (the leg list lives in the browser), every payload carries a
+`disclaimer`; nothing is ordered.
+
+**Ledger model.** Each leg is one row `{option_type, strike, side, lots,
+entry_price, exit_price?}`. `entry_price` is the premium the leg was opened at
+(the UI freezes the live LTP into the row when the leg is added; the API also
+defaults a missing one to the chain LTP). Setting `exit_price` *books* the leg —
+its P&L is realised and it stops contributing to the expiry payoff. An adjustment
+is therefore just more rows: book the old leg, open a new one. Re-opening a
+strike you already booked is a **new row**, hence a new opening trade.
+
+**Charges.** A flat `charge_per_trade` (default 50, owner-set) per *executed
+trade*, independent of lots: **one for every opening order and one for every
+closing order** — `charges_paid = charge x (rows + booked rows)`. A leg still
+open at expiry settles at intrinsic value and needs no closing trade;
+`exit_charges_if_closed_now = charge x open legs` shows what squaring off today
+would add. Brokerage slabs, STT, GST, exchange fees, slippage and margin are
+**not** modelled — only the flat amount.
+
+**Partial exit (exit some of a leg's lots).** Booking fewer lots than a row holds
+*splits* it: the exited lots become a booked row (`exit_price` set), the remainder
+stays an open row at the **same `entry_price`** with `opening_charge = false` —
+it came out of the same opening order, so it carries **no second opening charge**
+(a `false` flag drops that row's opening trade; default `true`). Selling 3 lots and
+exiting 1 costs 1 opening + 1 closing = 2 charges; closing the other 2 later adds
+one more closing charge. `open_trades` counts only rows with `opening_charge`.
+
+**Money** is rupees: points x `lot_size` x lots (`lot_size` from the option
+contract, overridable). With `sgn = +1 BUY / -1 SELL`, `qty = lots x lot_size`:
+
+- booked: `realized = (exit - entry) x sgn x qty`
+- open, mark-to-market: `unrealized = (LTP - entry) x sgn x qty`
+- `net_now = realized + unrealized - charges_paid`;
+  `net_if_closed_now = net_now - exit_charges_if_closed_now`
+- expiry payoff `net(S) = realized - charges_paid + sum_open sgn x qty x
+  (intrinsic(S) - entry)` — piecewise-linear in `S`, kinks at the open strikes.
+
+**Outputs.** `breakevens` (zero crossings, including the tails), `max_profit` /
+`max_loss` (rupees net at expiry; `null` = unbounded — only the upside tail can
+be, since `S >= 0`; a naked short put's loss is finite at `S = 0`), `pop`
+(lognormal on the ATM IV, integrated over the region where `net(S) > 0`; `null`
+without an IV), and a `ladder` of expiry spots — a grid at the chain's strike step
+spanning the open strikes and spot +/- `pad_steps`, plus a row for the spot, each
+open strike and each breakeven, tagged `spot | strike | breakeven`. Every row
+carries `pnl` (net of all charges paid) and `pnl_gross`. `net_now` is `null` when
+an open leg has no live LTP. All open legs are assumed to sit on the selected
+expiry.
+
+- `build_payoff(legs, *, spot, config, atm_iv, t_years, risk_free_rate) -> Payoff`
+  with `BuilderLegInput` / `BuilderConfig(lot_size, charge_per_trade=50,
+  ladder_step, pad_steps=6, max_ladder_rows=160)`; `payoff_to_dict`.
+  `BUILDER_VERSION` 0.1.0 (module-local; no `ALGO_VERSION` bump — not a scored
+  analysis).
+- Service `services.option_strategy_payoff` resolves LTP / lot size / ATM IV from
+  the live chain; endpoint `POST /instruments/{underlying_id}/option-strategies/payoff`.
+- Frontend `/instruments/:id/strategy-builder` (`docs/08`).
+
+**Compare a swap** (owner-authorised 2026-09-22 — "can we build alert if we adjust or replace this
+pe it will be taken small risk ... break even upper side will be 40 point sonly like"): not a new
+engine capability — the frontend calls `build_payoff` a **second time** with one open leg replaced
+(booked at its current LTP, a candidate strike opened in its place) and shows the two results side
+by side: net-if-closed-now, max profit/loss, and **room to breakeven** (points from spot to the
+nearest breakeven on each side — the reading the owner's own example used). The owner picks both the
+leg and the candidate strike; the engine never suggests one. No new pure function, no new endpoint —
+the existing stateless payoff endpoint is simply called twice.
 
 ## 12. Gaps, halts, non-final bars
 

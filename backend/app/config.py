@@ -85,6 +85,54 @@ class Settings(BaseSettings):
         "checkpoint proves otherwise.",
     )
 
+    # --- Fyers charges/MTF reporting (docs/17, owner 2026-10-24) ------------
+    # Isolated from the Upstox MarketDataProvider entirely — Fyers here is
+    # the owner's own account (charges + MTF interest reporting only, no
+    # orders, no P&L, no signals), not a market-data source.
+    fyers_access_token: SecretStr | None = Field(
+        default=None,
+        description="Runtime Fyers access token. Prefer the token file via "
+        "`analytical-fyers set-token`; this env var is a convenience.",
+    )
+    fyers_token_file: str = Field(
+        default=".secrets/fyers_token.json",
+        description="Git-ignored path (relative to CWD) for the runtime Fyers token.",
+    )
+    fyers_client_id: SecretStr | None = Field(
+        default=None,
+        description="Fyers Individual App client_id (app_id) — used only by "
+        "`analytical-fyers login` to run the daily OAuth code exchange.",
+    )
+    fyers_app_secret: SecretStr | None = Field(
+        default=None, description="Fyers Individual App app_secret — `login` only."
+    )
+    fyers_redirect_uri: str = Field(
+        default="http://localhost",
+        description="Fyers app redirect URI; must match the app registration exactly.",
+    )
+    fyers_base_url: str = Field(default="https://api-t1.fyers.in")
+    fyers_daily_sync: bool = Field(
+        default=True,
+        description="`analytical-worker serve` pulls the trailing "
+        "`fyers_sync_lookback_days` of charges/ledger/trade/realised-P&L reports and "
+        "upserts them automatically (owner 2026-10-28 — 'FILL ORDER ... EVERYDAY': stale "
+        "data had twice gone unnoticed because sync was manual-only). Requires a currently "
+        "valid Fyers token (`analytical-fyers login`, daily, 06:30 IST) — an expired token "
+        "is a normal daily occurrence here, not an error, and the tick is skipped quietly "
+        "until the owner re-authenticates. Set false to keep sync fully manual.",
+    )
+    fyers_sync_interval_seconds: int = Field(
+        default=6 * 3600,
+        description="How often the worker's Fyers sync job runs (also once on start).",
+    )
+    fyers_sync_lookback_days: int = Field(
+        default=7,
+        description="Calendar days back from today each Fyers sync tick re-pulls — wider "
+        "than one day on purpose, since Fyers' own Trade History report is documented to "
+        "lag a real fill by up to a day and this re-syncs over any such gap on the next "
+        "tick rather than only ever capturing 'today'.",
+    )
+
     # --- provider HTTP / rate limiting (docs/02 §6.7, docs/11 PV-5) --------
     provider_max_rps: float = Field(
         default=8.0,
@@ -200,6 +248,16 @@ class Settings(BaseSettings):
         default=6 * 3600,
         description="How often the worker's astro catch-up job runs (also once on start).",
     )
+    astro_forward_buffer_days: int = Field(
+        default=7,
+        description="Calendar days beyond today's IST date the daily catch-up also keeps "
+        "pre-built (owner — 'astro data till oct 1 only ... need to run next one day'), so "
+        "the Almanac's forward view always has a few upcoming weekdays ready rather than "
+        "running dry as real 'today' advances toward a fixed one-time backfill ceiling. "
+        "Ephemeris positions are deterministic, so this is not a forecast of anything "
+        "unobserved. Only applied on the live scheduled path — an explicit `today=` "
+        "override (tests, `analytical-astro build`) is used exactly as given, no buffer.",
+    )
 
     # --- worker / scheduler (docs/02 §3.7) ----------------------------
     run_worker_in_process: bool = False
@@ -251,6 +309,20 @@ class Settings(BaseSettings):
     pg_dump_path: str = Field(
         default="pg_dump",
         description="pg_dump executable (name on PATH or an absolute path).",
+    )
+
+    # --- option-history archive (docs/03; app/ops/archive.py) ----------
+    # owner 2026-09-28 — "old expiry data no need to show ... need to move
+    # historical data" -> "archive to a separate table/DB, then delete from
+    # the live tables". Run by hand (`python -m app.ops.archive`), not on
+    # the worker's own scheduler — see app/ops/archive.py's module docstring.
+    option_archive_min_days_expired: int = Field(
+        default=7,
+        description="Grace period (days) after an option contract rolls off "
+        "is_tracked before its OHLCV/OI history is eligible to archive.",
+    )
+    option_archive_batch_instruments: int = Field(
+        default=25, description="Instruments archived per transaction/commit."
     )
 
     # --- build / observability ---------------------------------------

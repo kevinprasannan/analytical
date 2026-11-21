@@ -436,6 +436,44 @@ engine, scoring, or the API.
   engine or scoring; the constituent read API (`docs/07` §4.14) joins it to a
   quote-on-read snapshot.
 
+### 5.9 Option-history archive (migration `0008`, spec: `app/ops/archive.py`)
+
+Owner 2026-09-28 — "Option chain need to move one by one near expiry old
+expiry data no need to show if its much more data data need to move
+historical data" → "archive to a separate table/DB, then delete from the
+live tables". A live check found 874 untracked (rolled-off) OPTION
+instruments already carrying 3M+ `ohlcv_bars` rows and 3M+ `open_interest`
+rows, dwarfing the 372 still-tracked ones — the option universe rolls
+weekly/monthly (`app.instruments.roll`) and never deletes the old
+instrument row or its history, just flips `is_tracked` to `false`.
+
+- **`ohlcv_bars_archive`** / **`open_interest_archive`** — the exact same
+  shape as `ohlcv_bars` / `open_interest` plus `archived_at`. Same identity
+  unique constraint (`instrument_id, timeframe, ts, provider`) so
+  archive-then-delete is idempotent (`ON CONFLICT DO NOTHING` on the
+  insert). Never scored, never read by any live endpoint or the engine —
+  cold storage only, in case the history is wanted again later.
+- `app.ops.archive.archive_option_history()` (CLI: `analytical-option-archive`
+  / `python -m app.ops.archive`) selects OPTION instruments that are
+  `is_tracked = false` **and** expired more than
+  `option_archive_min_days_expired` days ago (default 7 — a grace period so
+  a contract that only just rolled off tracking isn't archived before
+  anyone could look at it once more), moves their `ohlcv_bars` /
+  `open_interest` rows into the archive tables in batches of
+  `option_archive_batch_instruments` instruments per commit (default 25),
+  then deletes the live copies. The `instruments` row itself is **not**
+  archived or deleted — only its bulk history, which is where the size is.
+  `--dry-run` reports counts without writing; a real run asks for `--yes`
+  first (prints the dry-run numbers, writes nothing without it).
+- **Not on the worker's scheduler** — this is a manual/on-demand cleanup,
+  not an automatic recurring job like `analytical-db-backup` /
+  `analytical-universe-roll`. Making it recurring would be a further,
+  separate decision (the live tables would then lose option history past a
+  fixed age as ongoing behaviour, not a one-off backlog clear).
+- Per the `never-bare-alembic` house rule, migration `0008` and any real
+  `app.ops.archive` run against the shared `127.0.0.1:5432` instance are
+  the owner's to execute, not run automatically by Claude.
+
 ## 6. Retention (V1 defaults, configurable; strategic directive 22)
 
 | Data | Retention |
@@ -452,8 +490,10 @@ engine, scoring, or the API.
 | `current_*` projections | not time-pruned (one row per key) |
 
 All time-window deletes → convert cleanly to partition drops. Intraday
-backtesting depth is bounded by these windows; deeper history needs a future
-archival job.
+backtesting depth is bounded by these windows; deeper history for OPTION
+instruments now has a manual archival job (§5.9) — `python -m
+app.ops.archive` — rather than being deleted outright; other instrument
+types still have no archival path.
 
 ## 7. Sizing note
 

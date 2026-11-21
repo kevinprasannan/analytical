@@ -32,6 +32,22 @@ dependencies = [
     # websockets is the sync WS client. Owner sign-off 2026-08-31.
     "protobuf==5.29.6",
     "websockets>=13,<18",
+    # Fyers' own SDK (docs/17, owner sign-off 2026-10-24) — the Reports API
+    # (charges/ledger/trade-history) is documented only via SDK method
+    # calls, not raw REST paths; used solely by app/fyers/client.py.
+    # PACKAGING WARNING: fyers-apiv3's own install_requires hard-pins
+    # aiohttp==3.9.3 / aws_lambda_powertools==1.25.5 / websocket-client==
+    # 1.6.1 / setuptools==68.0.0 / asyncio==3.4.3 — none of these have a
+    # cp313 wheel (or, for the "asyncio" PyPI package, should ever be
+    # installed at all on Python 3.12+: it predates asyncio being in the
+    # stdlib and can shadow/break it). A plain `pip install .` /
+    # `uv sync` on this environment will fail on that chain. Verified
+    # working fix: install fyers-apiv3 with `--no-deps`, then install
+    # `requests`, `aiohttp`, `aws_lambda_powertools`, `websocket-client`
+    # at any current version (no `asyncio` package, ever) — `import
+    # fyers_apiv3.fyersModel` only actually needs those four at runtime
+    # for the synchronous (`is_async=False`) path this project uses.
+    "fyers-apiv3==3.2.0",
 ]
 
 [project.optional-dependencies]
@@ -53,6 +69,8 @@ analytical-instruments = "app.instruments.cli:main"
 analytical-backfill = "app.ingestion.cli:main"
 analytical-astro = "app.astro.cli:main"
 analytical-index-weights = "app.indices.cli:main"
+analytical-option-archive = "app.ops.archive:main"
+analytical-fyers = "app.fyers.cli:main"
 
 [build-system]
 requires = ["hatchling"]

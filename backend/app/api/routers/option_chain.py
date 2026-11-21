@@ -41,7 +41,7 @@ def option_chain(
         underlying_symbol=chain.underlying_symbol,
         spot=chain.spot,
         expiry=chain.expiry,
-        expiries=[e.isoformat() for e in services.option_expiries(db, underlying_id)],
+        expiries=services.option_expiries_for_display(db, underlying_id, chain.expiry),
         days_to_expiry=chain.days_to_expiry,
         t_years=chain.t_years,
         risk_free_rate=chain.risk_free_rate,

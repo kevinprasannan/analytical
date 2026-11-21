@@ -6,9 +6,16 @@ import type {
   AnalysisRuns,
   AnalysisSeries,
   OrbBacktestParams,
+  PayoffRequest,
+  PayoffResponse,
   OrbBacktestResponse,
   Applicability,
   AstroStudyResponse,
+  MoonLordDayLogResponse,
+  MultiTransitStudyResponse,
+  TransitDayLogResponse,
+  TransitPeriodsResponse,
+  TransitStudyResponse,
   BarsResponse,
   CalendarResponse,
   CalendarStatus,
@@ -22,8 +29,10 @@ import type {
   MoonDashaResponse,
   DayDetailResponse,
   KpTimelineResponse,
+  KpLordDayLogResponse,
   DayLogParams,
   DayLogResponse,
+  PlanetsDayLogResponse,
   HealthReady,
   InstrumentAnalyses,
   InstrumentCatalog,
@@ -51,7 +60,24 @@ import type {
   GoldenCrossGridResponse,
   FvgGridResponse,
   CrtGridResponse,
+  StructureGridResponse,
   GannCyclesResponse,
+  GoldDailyResponse,
+  FyersAuthExchangeResponse,
+  FyersAuthLoginUrlResponse,
+  FyersChargeRateModelResponse,
+  FyersChargesResponse,
+  FyersClosedPositionsResponse,
+  FyersMtfFundingLedgerResponse,
+  FyersMtfInterestResponse,
+  FyersChargesBySymbolResponse,
+  FyersManualPair,
+  FyersManualTradeLeg,
+  FyersOrderPnlLadderResponse,
+  FyersPnlResponse,
+  FyersPositionDetailResponse,
+  FyersPositionsResponse,
+  FyersTradeLogResponse,
   GapFadeStudyResponse,
   EventCalendarResponse,
   PivotsResponse,
@@ -380,6 +406,390 @@ export const useOptionStrategies = (underlyingId: number, expiry?: string) =>
     refetchInterval: () => (istSessionWindow() ? 60_000 : false),
   });
 
+// -- manual strategy builder payoff (docs/05 §11.7) ----------
+// POST but read-only: stateless, nothing is stored or ordered. Re-runs every 30 s in
+// session so the mark-to-market follows live LTPs.
+export const useStrategyPayoff = (underlyingId: number, req: PayoffRequest | null) =>
+  useQuery({
+    queryKey: ["strategy-payoff", underlyingId, JSON.stringify(req)] as const,
+    queryFn: () =>
+      api.post<PayoffResponse>(`/instruments/${underlyingId}/option-strategies/payoff`, req),
+    enabled: req !== null && req.legs.length > 0,
+    refetchInterval: () => (istSessionWindow() ? 30_000 : false),
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+
+// -- gold / USD-INR day-wise table (docs/07 §4.28) --------------
+export const useGoldDaily = (opts: {
+  start?: string;
+  end?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+}) => {
+  const sort = opts.sort ?? "-d";
+  const limit = opts.limit ?? 50;
+  const offset = opts.offset ?? 0;
+  return useQuery({
+    queryKey: ["gold-daily", opts.start ?? "", opts.end ?? "", sort, limit, offset] as const,
+    queryFn: () =>
+      api.get<GoldDailyResponse>("/gold/daily", {
+        start: opts.start || undefined,
+        end: opts.end || undefined,
+        sort,
+        limit,
+        offset,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
+
+// -- Fyers charges / MTF interest (docs/17, owner 2026-10-24) ----------
+// Read-only reporting over the owner's own Fyers account — charges + MTF
+// interest only, synced manually via `analytical-fyers sync` (the worker
+// never touches this).
+export const useFyersCharges = (opts: {
+  start?: string;
+  end?: string;
+  groupBy?: "day" | "month";
+  // owner — "need a filter equity and FNO"
+  segment?: "all" | "equity" | "fno";
+}) => {
+  const groupBy = opts.groupBy ?? "day";
+  const segment = opts.segment ?? "all";
+  return useQuery({
+    queryKey: ["fyers-charges", opts.start ?? "", opts.end ?? "", groupBy, segment] as const,
+    queryFn: () =>
+      api.get<FyersChargesResponse>("/fyers/charges", {
+        start: opts.start || undefined,
+        end: opts.end || undefined,
+        group_by: groupBy,
+        segment,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
+
+export const useFyersMtfInterest = (opts: { start?: string; end?: string }) =>
+  useQuery({
+    queryKey: ["fyers-mtf-interest", opts.start ?? "", opts.end ?? ""] as const,
+    queryFn: () =>
+      api.get<FyersMtfInterestResponse>("/fyers/mtf-interest", {
+        start: opts.start || undefined,
+        end: opts.end || undefined,
+      }),
+    placeholderData: (prev) => prev,
+  });
+
+// owner 2026-10-26, pasting a real day-by-day "Funding added / (reversed)
+// / Estimated cumulative funding / Daily interest / Cumulative interest"
+// table: built from Fyers' own already-posted MTF funding/reversal
+// ledger rows — account-wide (the ledger has no per-symbol field), not
+// the per-order FIFO interest reconstruction used elsewhere on this page.
+// Updated 2026-10-27 once the owner pasted Fyers' own real MTF interest
+// slab-rate article: no more flat rate input — each day's rate now comes
+// from Fyers' own published slab table, applied to the real ledger
+// balance scaled by fundedPct.
+export const useFyersMtfFundingLedger = (opts: {
+  start?: string;
+  end?: string;
+  fundedPct?: number;
+}) => {
+  const fundedPct = opts.fundedPct ?? 72.5;
+  return useQuery({
+    queryKey: ["fyers-mtf-funding-ledger", opts.start ?? "", opts.end ?? "", fundedPct] as const,
+    queryFn: () =>
+      api.get<FyersMtfFundingLedgerResponse>("/fyers/mtf-funding-ledger", {
+        start: opts.start || undefined,
+        end: opts.end || undefined,
+        funded_pct: fundedPct,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
+
+export const useFyersChargesBySymbol = (opts: {
+  start?: string;
+  end?: string;
+  segment?: "all" | "equity" | "fno";
+}) => {
+  const segment = opts.segment ?? "all";
+  return useQuery({
+    queryKey: ["fyers-charges-by-symbol", opts.start ?? "", opts.end ?? "", segment] as const,
+    queryFn: () =>
+      api.get<FyersChargesBySymbolResponse>("/fyers/charges/by-symbol", {
+        start: opts.start || undefined,
+        end: opts.end || undefined,
+        segment,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
+
+// owner 2026-10-24 — "add P/L and daya wise and stock wise" (a deliberate
+// reversal of this module's original "Charges and MTF charges only"
+// scope, recorded as such). Reads Fyers' own already-computed realised
+// P&L, not re-derived from raw trades.
+export const useFyersPnl = (opts: {
+  start?: string;
+  end?: string;
+  groupBy?: "day" | "symbol";
+  segment?: "all" | "equity" | "fno";
+}) => {
+  const groupBy = opts.groupBy ?? "day";
+  const segment = opts.segment ?? "all";
+  return useQuery({
+    queryKey: ["fyers-pnl", opts.start ?? "", opts.end ?? "", groupBy, segment] as const,
+    queryFn: () =>
+      api.get<FyersPnlResponse>("/fyers/pnl", {
+        start: opts.start || undefined,
+        end: opts.end || undefined,
+        group_by: groupBy,
+        segment,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
+
+// owner 2026-10-24 — "P&L need equity wise ... need to show exact break
+// even to get profit after mtf and charges ... every day count changes
+// p/l and broker fee". **Live** — not synced/persisted; fetches current
+// open positions fresh from Fyers on every call. interestRatePct is
+// user-editable (default 16.49% p.a.) since Fyers exposes neither the
+// exact MTF-borrowed amount per position nor real-time unposted interest.
+export const useFyersPositions = (opts: { interestRatePct?: number; fundedPct?: number }) => {
+  const interestRatePct = opts.interestRatePct ?? 16.49;
+  const fundedPct = opts.fundedPct ?? 70;
+  return useQuery({
+    queryKey: ["fyers-positions", interestRatePct, fundedPct] as const,
+    queryFn: () =>
+      api.get<FyersPositionsResponse>("/fyers/positions", {
+        interest_rate_pct: interestRatePct,
+        funded_pct: fundedPct,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
+
+// owner 2026-10-27 — "Open positions — breakeven after MTF & charges / add
+// closed also": every symbol with synced trade history Fyers' live
+// Positions call no longer reports as open.
+export const useFyersClosedPositions = (opts: { interestRatePct?: number; fundedPct?: number }) => {
+  const interestRatePct = opts.interestRatePct ?? 16.49;
+  const fundedPct = opts.fundedPct ?? 70;
+  return useQuery({
+    queryKey: ["fyers-closed-positions", interestRatePct, fundedPct] as const,
+    queryFn: () =>
+      api.get<FyersClosedPositionsResponse>("/fyers/positions/closed", {
+        interest_rate_pct: interestRatePct,
+        funded_pct: fundedPct,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
+
+// owner 2026-10-24 — "I WANT EACH BUY NEED TO SHOW SELL ALSO NEED TO SHOW
+// WHEN DRAG DOP ITS MATCH WITH THAT": the raw chronological trade log, not
+// Fyers' own FIFO lot-matching (not exposed) — every trade in order.
+export const useFyersTradeLog = (opts: {
+  start?: string;
+  end?: string;
+  symbol?: string;
+  segment?: "all" | "equity" | "fno";
+  enabled?: boolean;
+}) => {
+  const segment = opts.segment ?? "all";
+  return useQuery({
+    queryKey: [
+      "fyers-trade-log",
+      opts.start ?? "",
+      opts.end ?? "",
+      opts.symbol ?? "",
+      segment,
+    ] as const,
+    queryFn: () =>
+      api.get<FyersTradeLogResponse>("/fyers/trades", {
+        start: opts.start || undefined,
+        end: opts.end || undefined,
+        symbol: opts.symbol || undefined,
+        segment,
+      }),
+    enabled: opts.enabled ?? true,
+    placeholderData: (prev) => prev,
+  });
+};
+
+// owner 2026-10-24 — "pAY OFF GRAph AND EXECUTION CHARGES AND INTEREST
+// BREAKUP NEEDED": the click-through detail behind one open position — a
+// payoff table ladder (decision 11 bars charts), real charge components,
+// and a day-by-day MTF interest accrual ladder. Fetched only once a
+// position is actually clicked (``enabled``).
+export const useFyersPositionDetail = (opts: {
+  symbol?: string;
+  interestRatePct?: number;
+  fundedPct?: number;
+  enabled?: boolean;
+}) => {
+  const interestRatePct = opts.interestRatePct ?? 16.49;
+  const fundedPct = opts.fundedPct ?? 70;
+  return useQuery({
+    queryKey: ["fyers-position-detail", opts.symbol ?? "", interestRatePct, fundedPct] as const,
+    queryFn: () =>
+      api.get<FyersPositionDetailResponse>("/fyers/positions/detail", {
+        symbol: opts.symbol,
+        interest_rate_pct: interestRatePct,
+        funded_pct: fundedPct,
+      }),
+    enabled: (opts.enabled ?? true) && !!opts.symbol,
+    placeholderData: (prev) => prev,
+  });
+};
+
+// owner 2026-10-30 — "no need to set one stock its common Buy Sell Partly
+// if i sell 100 quantity 1 rupee means 20 20 Chages Dp charges 14 and STT
+// will be dybnamic like i need a break up": this account's own observed
+// charge rate, broken into every real named component Fyers charges — not
+// scoped to a symbol, since the fee structure is the same for every equity
+// symbol in a segment. Every estimate (buy/sell breakdown, qty ladder,
+// split-vs-single compare) is computed client-side from this one model via
+// estimateFyersOrderCharge below — no second endpoint needed, since every
+// value-proportional component is linear in trade value.
+export const useFyersChargeRateModel = (opts: { segment?: "equity" | "fno"; enabled?: boolean }) => {
+  const segment = opts.segment ?? "equity";
+  return useQuery({
+    queryKey: ["fyers-charge-rate-model", segment] as const,
+    queryFn: () => api.get<FyersChargeRateModelResponse>("/fyers/charges/rate-model", { segment }),
+    enabled: opts.enabled ?? true,
+    placeholderData: (prev) => prev,
+  });
+};
+
+/** Mirrors the backend's own `estimate_order_charge` exactly — one
+ * hypothetical order at this account's observed rate model, broken into
+ * every real named component. `dpCharge` is caller-supplied (Fyers posts DP
+ * charges on a settlement lag that doesn't reduce to one clean formula from
+ * this account's own history — see `charges.py`'s module comment) and only
+ * ever applied on a SELL; stamp duty only ever applies on a BUY (both by
+ * rule). GST = 18% of (brokerage + transaction charges), confirmed real
+ * formula, not its own rate — which means an extra order also costs 18% of
+ * one more brokerage fee in GST, not just the brokerage itself. */
+export function estimateFyersOrderCharge(
+  qty: number,
+  price: number,
+  side: "BUY" | "SELL",
+  model: Pick<
+    FyersChargeRateModelResponse,
+    | "per_order_fee"
+    | "transaction_charges_rate_pct"
+    | "stt_rate_pct"
+    | "stamp_duty_rate_pct"
+    | "sebi_toc_rate_pct"
+    | "ipft_rate_pct"
+    | "gst_rate_pct"
+  >,
+  dpCharge = 0,
+) {
+  const tradeValue = qty * price;
+  const transactionCharges = (tradeValue * model.transaction_charges_rate_pct) / 100;
+  const stt = (tradeValue * model.stt_rate_pct) / 100;
+  const stampDuty = side === "BUY" ? (tradeValue * model.stamp_duty_rate_pct) / 100 : 0;
+  const sebiToc = (tradeValue * model.sebi_toc_rate_pct) / 100;
+  const ipft = (tradeValue * model.ipft_rate_pct) / 100;
+  const gst = ((model.per_order_fee + transactionCharges) * model.gst_rate_pct) / 100;
+  const appliedDp = side === "SELL" ? dpCharge : 0;
+  const totalCharge =
+    model.per_order_fee + appliedDp + transactionCharges + gst + stt + stampDuty + sebiToc + ipft;
+  return {
+    side,
+    qty,
+    price,
+    tradeValue,
+    brokerage: model.per_order_fee,
+    dpCharge: appliedDp,
+    transactionCharges,
+    gst,
+    stt,
+    stampDuty,
+    sebiToc,
+    ipft,
+    totalCharge,
+  };
+}
+
+// owner 2026-10-26 — pasted a mock table asking for Buy/Sell charges, MTF
+// charges, MTF interest, P/L and unrealised all attributed per order. A
+// new dedicated view (per AskUserQuestion) — FIFO-matched against the
+// symbol's own order history (our own reconstruction, not Fyers' own).
+// owner 2026-10-26 — "Today sold tata stell not reflecting" then "yes
+// then only average will work out": Fyers' own Trade History report
+// lags real fills by up to a day (confirmed live). manualTrades lets a
+// not-yet-posted trade still participate in FIFO matching for this one
+// read — nothing is persisted server-side, so the caller (FyersCharges,
+// via localStorage) has to keep supplying it every time.
+// owner 2026-10-26 — pasting the ladder's own real output: "i want to pair
+// this 71.07-72.02 to match": manualPairs overrides the default oldest-
+// lot-first FIFO match for one or more sell orders, pinning each to a
+// specific buy order instead — also stateless, re-supplied every read.
+export const useFyersOrderPnlLadder = (opts: {
+  symbol?: string;
+  interestRatePct?: number;
+  fundedPct?: number;
+  manualTrades?: FyersManualTradeLeg[];
+  manualPairs?: FyersManualPair[];
+  enabled?: boolean;
+}) => {
+  const interestRatePct = opts.interestRatePct ?? 16.49;
+  const fundedPct = opts.fundedPct ?? 70;
+  const manualTrades = opts.manualTrades ?? [];
+  const manualPairs = opts.manualPairs ?? [];
+  return useQuery({
+    queryKey: [
+      "fyers-order-pnl-ladder",
+      opts.symbol ?? "",
+      interestRatePct,
+      fundedPct,
+      manualTrades,
+      manualPairs,
+    ] as const,
+    queryFn: () =>
+      api.post<FyersOrderPnlLadderResponse>("/fyers/positions/order-pnl", {
+        symbol: opts.symbol,
+        interest_rate_pct: interestRatePct,
+        funded_pct: fundedPct,
+        manual_trades: manualTrades,
+        manual_pairs: manualPairs,
+      }),
+    enabled: (opts.enabled ?? true) && !!opts.symbol,
+    placeholderData: (prev) => prev,
+  });
+};
+
+// owner, after three real consecutive "invalid auth code" rejections on a
+// manual copy-paste login: Fyers' one-time auth code is almost certainly
+// consumed well inside the time a human needs to copy a URL out of a
+// browser and paste it into chat. Not a cached query — a one-shot,
+// fire-once side effect called directly from Dashboard's own mount effect
+// (the registered OAuth redirect target), not through useQuery/useMutation,
+// since there is nothing here worth caching or retrying automatically.
+export const exchangeFyersAuthCode = (authCode: string) =>
+  api.post<FyersAuthExchangeResponse>("/fyers/auth/exchange", { auth_code: authCode });
+
+// owner — "can u display link fyers url instead of error mssage": every
+// Fyers panel's error display can offer a direct login link the instant
+// the token's expired, instead of just printing the raw error text.
+// `enabled` lets a caller (ProblemError) only fetch this when the error it's
+// rendering actually is the Fyers-token-expired one — a long staleTime since
+// the URL only changes if client_id/redirect_uri/base_url themselves change.
+export const useFyersLoginUrl = (opts?: { enabled?: boolean }) =>
+  useQuery({
+    queryKey: ["fyers-auth-login-url"] as const,
+    queryFn: () => api.get<FyersAuthLoginUrlResponse>("/fyers/auth/login-url"),
+    enabled: opts?.enabled ?? true,
+    staleTime: 60 * 60 * 1000,
+    retry: false,
+  });
+
 // -- OI pulse (trending OI) --------------------------------
 export const useOiPulse = (
   underlyingId: number,
@@ -453,7 +863,17 @@ export const useOiMoverLtpTrace = (
 // -- strike-by-time CE|strike|PE OI-change ladder (docs/05 §11.4) --
 export const useOiLadder = (
   underlyingId: number,
-  opts: { marks?: number; stepMin?: number; windowUp?: number; windowDown?: number } = {},
+  opts: {
+    marks?: number;
+    stepMin?: number;
+    windowUp?: number;
+    windowDown?: number;
+    // an explicit HH:MM (IST) window into today's session — owner 2026-09-29:
+    // "need to set from and to time because track old today"; given together
+    // or not at all, and replace the default "marks recent columns" anchor
+    fromTime?: string;
+    toTime?: string;
+  } = {},
 ) =>
   useQuery({
     queryKey: [
@@ -463,6 +883,8 @@ export const useOiLadder = (
       opts.stepMin ?? 1,
       opts.windowUp ?? 6,
       opts.windowDown ?? 6,
+      opts.fromTime ?? "",
+      opts.toTime ?? "",
     ] as const,
     queryFn: () => {
       const qs = new URLSearchParams({
@@ -471,9 +893,16 @@ export const useOiLadder = (
         window_up: String(opts.windowUp ?? 6),
         window_down: String(opts.windowDown ?? 6),
       });
+      if (opts.fromTime && opts.toTime) {
+        qs.set("from_time", opts.fromTime);
+        qs.set("to_time", opts.toTime);
+      }
       return api.get<OiLadderResponse>(`/instruments/${underlyingId}/oi-ladder?${qs}`);
     },
-    refetchInterval: () => (istSessionWindow() ? 45_000 : false),
+    // a fixed from/to window into today doesn't need to keep polling — only the
+    // default "recent marks ending now" mode benefits from a live re-fetch
+    refetchInterval: () =>
+      opts.fromTime && opts.toTime ? false : istSessionWindow() ? 45_000 : false,
     placeholderData: (prev) => prev,
     retry: false,
   });
@@ -593,6 +1022,16 @@ export const useCrtGrid = (instrumentId: number) =>
     retry: false,
   });
 
+// -- Market structure: HH/HL/LH/LL + COC/COS per timeframe (docs/05 §9h) -----
+export const useStructureGrid = (instrumentId: number) =>
+  useQuery({
+    queryKey: ["structure-grid", instrumentId] as const,
+    queryFn: () => api.get<StructureGridResponse>(`/instruments/${instrumentId}/structure-grid`),
+    refetchInterval: () => (istSessionWindow() ? 60_000 : false),
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+
 // -- CPR + classic pivots, daily/weekly/monthly (docs/05 §10.13) --
 export const usePivots = (
   instrumentId: number,
@@ -623,12 +1062,309 @@ export const useAstroStudy = (opts: { underlying?: string; start?: string; end?:
   });
 };
 
+// -- astro planet-transit x market study (owner: "select Planet ... select
+// place rasi select or natchatiram select based tat period day by market
+// change need") --
+export const useAstroTransitStudy = (opts: {
+  body: string | null;
+  rashi?: string;
+  nakshatra?: string;
+  retrograde?: boolean;
+  underlying?: string;
+}) => {
+  const underlying = opts.underlying ?? "NIFTY-INDEX";
+  return useQuery({
+    queryKey: [
+      "astro-transit-study",
+      opts.body ?? "",
+      opts.rashi ?? "",
+      opts.nakshatra ?? "",
+      opts.retrograde ?? "",
+      underlying,
+    ] as const,
+    queryFn: () =>
+      api.get<TransitStudyResponse>("/astro/transit-study", {
+        body: opts.body,
+        rashi: opts.rashi,
+        nakshatra: opts.nakshatra,
+        retrograde: opts.retrograde,
+        underlying,
+      }),
+    enabled: opts.body != null,
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+};
+
+// -- astro planet-transit day log (owner: "i m not able to seen i need day
+// log like planet transit") — same filters as useAstroTransitStudy, but a
+// full sortable/paginated day-by-day list, usable with no filter at all --
+export const useAstroTransitDays = (opts: {
+  body: string | null;
+  rashi?: string;
+  nakshatra?: string;
+  retrograde?: boolean;
+  start?: string;
+  end?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+  underlying?: string;
+  enabled?: boolean;
+}) => {
+  const underlying = opts.underlying ?? "NIFTY-INDEX";
+  const sort = opts.sort ?? "-ret";
+  const limit = opts.limit ?? 50;
+  const offset = opts.offset ?? 0;
+  return useQuery({
+    queryKey: [
+      "astro-transit-days",
+      opts.body ?? "",
+      opts.rashi ?? "",
+      opts.nakshatra ?? "",
+      opts.retrograde ?? "",
+      opts.start ?? "",
+      opts.end ?? "",
+      sort,
+      limit,
+      offset,
+      underlying,
+    ] as const,
+    queryFn: () =>
+      api.get<TransitDayLogResponse>("/astro/transit-study/days", {
+        body: opts.body,
+        rashi: opts.rashi,
+        nakshatra: opts.nakshatra,
+        retrograde: opts.retrograde,
+        start: opts.start,
+        end: opts.end,
+        sort,
+        limit,
+        offset,
+        underlying,
+      }),
+    enabled: opts.body != null && opts.enabled !== false,
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+};
+
+// -- Moon nakshatra-lord day log (owner: "Moon, Moon Nakshatra, Moon Nakshatra
+// lord, [lord's] current place and market that day value ... retro also need
+// and power like neesam utcham") --------------------------------------------
+export const useAstroMoonLordDays = (opts: {
+  lord?: string;
+  moonRashi?: string;
+  moonNakshatra?: string;
+  lordRashi?: string;
+  lordRetrograde?: boolean;
+  lordDignity?: string;
+  relation?: number;
+  start?: string;
+  end?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+  underlying?: string;
+}) => {
+  const underlying = opts.underlying ?? "NIFTY-INDEX";
+  const sort = opts.sort ?? "-ret";
+  const limit = opts.limit ?? 50;
+  const offset = opts.offset ?? 0;
+  return useQuery({
+    queryKey: [
+      "astro-moon-lord-days",
+      opts.lord ?? "",
+      opts.moonRashi ?? "",
+      opts.moonNakshatra ?? "",
+      opts.lordRashi ?? "",
+      opts.lordRetrograde ?? "",
+      opts.lordDignity ?? "",
+      opts.relation ?? "",
+      opts.start ?? "",
+      opts.end ?? "",
+      sort,
+      limit,
+      offset,
+      underlying,
+    ] as const,
+    queryFn: () =>
+      api.get<MoonLordDayLogResponse>("/astro/moon-lord/days", {
+        lord: opts.lord,
+        moon_rashi: opts.moonRashi,
+        moon_nakshatra: opts.moonNakshatra,
+        lord_rashi: opts.lordRashi,
+        lord_retrograde: opts.lordRetrograde,
+        lord_dignity: opts.lordDignity,
+        relation: opts.relation,
+        start: opts.start,
+        end: opts.end,
+        sort,
+        limit,
+        offset,
+        underlying,
+      }),
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+};
+
+export type MultiTransitLegInput = {
+  body: string;
+  rashi?: string;
+  nakshatra?: string;
+  retrograde?: boolean;
+};
+
+// -- astro multi-planet transit day log (owner: "planet rasi naksathiram
+// retrogate like need to add more filter default any anny like ..
+// example saturn meenam rahu kumbam like") — AND-intersection across N
+// grahas, each its own rasi/nakshatra/motion filter --
+export const useAstroTransitMulti = (opts: {
+  legs: MultiTransitLegInput[];
+  start?: string;
+  end?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+  underlying?: string;
+  enabled?: boolean;
+}) => {
+  const underlying = opts.underlying ?? "NIFTY-INDEX";
+  const sort = opts.sort ?? "-ret";
+  const limit = opts.limit ?? 50;
+  const offset = opts.offset ?? 0;
+  const legsJson = JSON.stringify(opts.legs);
+  return useQuery({
+    queryKey: [
+      "astro-transit-multi",
+      legsJson,
+      opts.start ?? "",
+      opts.end ?? "",
+      sort,
+      limit,
+      offset,
+      underlying,
+    ] as const,
+    queryFn: () =>
+      api.get<MultiTransitStudyResponse>("/astro/transit-study/multi", {
+        legs: legsJson,
+        start: opts.start,
+        end: opts.end,
+        sort,
+        limit,
+        offset,
+        underlying,
+      }),
+    enabled: opts.legs.length > 0 && opts.enabled !== false,
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+};
+
+// -- astro planet-transit nakshatra periods (owner: "i need aggregate the
+// continuos period like select planet natchatram example planet if
+// select natcharam group by day1 to day70 low high needed group by
+// natchatram their low and high if retrogate is there add also that
+// period low and high needed") — contiguous nakshatra-stay periods with
+// market low/high per period, retrograde sub-periods broken out --
+export const useAstroTransitPeriods = (opts: {
+  body: string | null;
+  nakshatra?: string;
+  rashi?: string;
+  pada?: number;
+  groupBy?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+  underlying?: string;
+}) => {
+  const underlying = opts.underlying ?? "NIFTY-INDEX";
+  const groupBy = opts.groupBy ?? "nakshatra";
+  const sort = opts.sort ?? "-start";
+  const limit = opts.limit ?? 50;
+  const offset = opts.offset ?? 0;
+  return useQuery({
+    queryKey: [
+      "astro-transit-periods",
+      opts.body ?? "",
+      opts.nakshatra ?? "",
+      opts.rashi ?? "",
+      opts.pada ?? "",
+      groupBy,
+      sort,
+      limit,
+      offset,
+      underlying,
+    ] as const,
+    queryFn: () =>
+      api.get<TransitPeriodsResponse>("/astro/transit-study/periods", {
+        body: opts.body,
+        nakshatra: opts.nakshatra,
+        rashi: opts.rashi,
+        pada: opts.pada,
+        group_by: groupBy,
+        sort,
+        limit,
+        offset,
+        underlying,
+      }),
+    enabled: opts.body != null,
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+};
+
 export const useAstroDays = (params: DayLogParams) =>
   useQuery({
     queryKey: ["astro-days", params] as const,
     queryFn: () => api.get<DayLogResponse>("/astro/days", { ...params }),
     placeholderData: (prev) => prev, // keep the last page visible while the next loads
   });
+
+export const useAstroPlanetsDays = (opts: {
+  underlying?: string;
+  start?: string;
+  end?: string;
+  // owner — "Moon askathra based and their naksatra place based": the
+  // Moon's own nakshatra, and separately its nakshatra-lord's own current
+  // rashi ("place") — docs/13 §5.2a.
+  moonNakshatra?: string;
+  moonNaklordRashi?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+} = {}) => {
+  const underlying = opts.underlying ?? "NIFTY-INDEX";
+  const sort = opts.sort ?? "-ret";
+  const limit = opts.limit ?? 50;
+  const offset = opts.offset ?? 0;
+  return useQuery({
+    queryKey: [
+      "astro-planets-days",
+      opts.start ?? "",
+      opts.end ?? "",
+      opts.moonNakshatra ?? "",
+      opts.moonNaklordRashi ?? "",
+      sort,
+      limit,
+      offset,
+      underlying,
+    ] as const,
+    queryFn: () =>
+      api.get<PlanetsDayLogResponse>("/astro/planets/days", {
+        start: opts.start,
+        end: opts.end,
+        moon_nakshatra: opts.moonNakshatra,
+        moon_naklord_rashi: opts.moonNaklordRashi,
+        sort,
+        limit,
+        offset,
+        underlying,
+      }),
+    placeholderData: (prev) => prev,
+  });
+};
 
 export const useAstroAlmanac = (params: AlmanacParams) =>
   useQuery({
@@ -664,14 +1400,60 @@ export const useAstroKpTimeline = (
   end: string,
   level: "sub" | "sub_sub",
   underlying = "NIFTY-INDEX",
+  // session start (added 2026-09-29, owner: "need opening time 09:00 & 09:15
+  // enough") — 09:00 or later; defaults to 09:00 to match the endpoint's own default
+  start = "09:00",
 ) =>
   useQuery({
-    queryKey: ["astro-kp-timeline", d ?? "", end, level, underlying] as const,
+    queryKey: ["astro-kp-timeline", d ?? "", start, end, level, underlying] as const,
     queryFn: () =>
-      api.get<KpTimelineResponse>(`/astro/days/${d}/kp-timeline`, { end, level, underlying }),
+      api.get<KpTimelineResponse>(`/astro/days/${d}/kp-timeline`, {
+        start,
+        end,
+        level,
+        underlying,
+      }),
     enabled: !!d,
     placeholderData: (prev) => prev,
   });
+
+// -- KP lord day log (added 2026-09-29, owner: "in kp lord day wise needed
+// not need time ? like day log") — one row per day, no start/end/level picker --
+export const useAstroKpLordDays = (opts: {
+  start?: string;
+  end?: string;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+  underlying?: string;
+} = {}) => {
+  const underlying = opts.underlying ?? "NIFTY-INDEX";
+  const sort = opts.sort ?? "-ret";
+  const limit = opts.limit ?? 50;
+  const offset = opts.offset ?? 0;
+  return useQuery({
+    queryKey: [
+      "astro-kp-lord-days",
+      opts.start ?? "",
+      opts.end ?? "",
+      sort,
+      limit,
+      offset,
+      underlying,
+    ] as const,
+    queryFn: () =>
+      api.get<KpLordDayLogResponse>("/astro/kp-lords/days", {
+        start: opts.start,
+        end: opts.end,
+        sort,
+        limit,
+        offset,
+        underlying,
+      }),
+    placeholderData: (prev) => prev,
+    retry: false,
+  });
+};
 
 // -- config ---------------------------------------------------
 export const useConfig = () =>

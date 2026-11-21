@@ -21,8 +21,12 @@ from sqlalchemy.orm import Session
 from analytical_core.options.strategy import strategy_book_to_dict
 from app.api import services
 from app.api.deps import get_db
-from app.api.errors import not_found
-from app.api.schemas.option_strategy import OptionStrategyResponse
+from app.api.errors import ApiError, not_found
+from app.api.schemas.option_strategy import (
+    OptionStrategyResponse,
+    PayoffRequest,
+    PayoffResponse,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["option-strategy"])
 
@@ -48,3 +52,40 @@ def option_strategies(
     if book is None:
         raise not_found("option strategies (no option instruments / no spot / unknown expiry)")
     return OptionStrategyResponse.model_validate(strategy_book_to_dict(book))
+
+
+@router.post(
+    "/instruments/{underlying_id}/option-strategies/payoff",
+    response_model=PayoffResponse,
+)
+def option_strategy_payoff(
+    underlying_id: int,
+    body: PayoffRequest,
+    db: Session = Depends(get_db),
+) -> PayoffResponse:
+    """Payoff of a hand-built position (docs/05 §11.7, owner-authorised 2026-09-21).
+
+    Each leg is a ledger row: an opening trade, plus a closing ("booked") trade when
+    ``exit_price`` is set. An open leg's ``entry_price`` defaults to its live LTP.
+    Charges are a flat ``charge_per_trade`` (default 50) per executed trade — every
+    opening order and every closing order — so re-opening a strike you booked adds
+    another. Returns realised / unrealised / net-now / if-closed-now P&L in rupees,
+    the expiry payoff ladder, breakevens, max profit / loss and a lognormal PoP.
+    Stateless, computed on read — nothing is stored and nothing is ordered."""
+    if services.get_instrument(db, underlying_id) is None:
+        raise not_found("instrument")
+    try:
+        res = services.option_strategy_payoff(
+            db,
+            underlying_id,
+            legs=[lg.model_dump() for lg in body.legs],
+            expiry=body.expiry,
+            charge_per_trade=body.charge_per_trade,
+            lot_size=body.lot_size,
+            pad_steps=body.pad_steps,
+        )
+    except ValueError as exc:
+        raise ApiError(422, "Unprocessable Entity", str(exc)) from exc
+    if res is None:
+        raise not_found("option chain (no option instruments / no spot / unknown expiry)")
+    return PayoffResponse.model_validate(res)

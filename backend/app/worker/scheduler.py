@@ -19,7 +19,7 @@ from __future__ import annotations
 import signal
 import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import structlog
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -35,6 +35,7 @@ _JOB_ID = "analytical-cycle"
 _ASTRO_JOB_ID = "analytical-astro-catchup"
 _ROLL_JOB_ID = "analytical-universe-roll"
 _BACKUP_JOB_ID = "analytical-db-backup"
+_FYERS_SYNC_JOB_ID = "analytical-fyers-sync"
 
 
 def run_astro_catch_up(settings: Settings | None = None) -> None:
@@ -88,6 +89,52 @@ def run_db_backup(settings: Settings | None = None) -> None:
         _LOG.error("db backup failed", error=repr(exc))
 
 
+def run_fyers_sync(settings: Settings | None = None) -> dict[str, int] | None:
+    """Timer job (docs/17, owner 2026-10-28 — "FILL ORDER ... EVERYDAY"):
+    pulls the trailing ``fyers_sync_lookback_days`` of charges/ledger/
+    trade/realised-P&L reports and upserts them, so the Fyers charges/MTF
+    screen stays current without a manual ``analytical-fyers sync`` run
+    (the gap this closes: a whole trading day — 2026-10-27 — went
+    unsynced and unnoticed until the owner spotted it, purely because
+    sync had always been manual-only). A currently-expired Fyers token
+    is a normal daily occurrence (06:30 IST), not an error — the tick is
+    skipped quietly rather than logged as a failure, exactly like a
+    missing ``fyers_client_id`` (module not configured in this
+    environment). Isolated from the Upstox-provider engine cycle
+    entirely; still strictly read-only reporting (docs/17) — this job
+    only ever pulls and upserts, never places or modifies anything.
+    Never raises into the scheduler — returns ``None`` on any skip/error,
+    the upserted-row counts on success (also called directly, not just on
+    the timer, right after a fresh token is stored — see
+    ``app.fyers.cli``/``app.api.routers.fyers`` — so a day's orders are
+    synced the moment that day's token exists, not just on the next
+    ``fyers_sync_interval_seconds`` tick)."""
+    settings = settings or get_settings()
+    try:
+        if not settings.fyers_client_id:
+            return None
+        from analytical_core.enums import ProviderAuthState
+        from app.fyers.auth import FyersAuthProvider
+        from app.fyers.client import FyersReportsClient
+        from app.fyers.sync import sync_range
+
+        auth = FyersAuthProvider(settings)
+        if auth.auth_state() is not ProviderAuthState.OK:
+            _LOG.info("fyers sync tick skipped", reason="token not currently valid")
+            return None
+        client_id = settings.fyers_client_id.get_secret_value()
+        client = FyersReportsClient(client_id=client_id, token_provider=auth.access_token)
+        end = datetime.now(UTC).date()
+        start = end - timedelta(days=settings.fyers_sync_lookback_days)
+        with session_scope(settings) as session:
+            counts = sync_range(session, client, start=start.isoformat(), end=end.isoformat())
+        _LOG.info("fyers sync done", start=start.isoformat(), end=end.isoformat(), **counts)
+        return counts
+    except Exception as exc:  # pragma: no cover - defensive; keep the loop alive
+        _LOG.error("fyers sync failed", error=repr(exc))
+        return None
+
+
 def build_scheduler(
     run_once: Callable[[], object],
     settings: Settings | None = None,
@@ -133,6 +180,17 @@ def build_scheduler(
             max_instances=1,
             coalesce=True,
             misfire_grace_time=3600,
+        )
+    if settings.fyers_daily_sync:
+        scheduler.add_job(
+            lambda: run_fyers_sync(settings),
+            trigger="interval",
+            seconds=settings.fyers_sync_interval_seconds,
+            id=_FYERS_SYNC_JOB_ID,
+            next_run_time=datetime.now(UTC),  # sync once on start
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=900,
         )
     return scheduler
 

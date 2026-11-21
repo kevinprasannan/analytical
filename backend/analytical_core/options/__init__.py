@@ -3,6 +3,16 @@
 from __future__ import annotations
 
 from analytical_core.options.black_scholes import Greeks, bs_greeks, bs_price
+from analytical_core.options.builder import (
+    BUILDER_VERSION,
+    BuilderConfig,
+    BuilderLegInput,
+    LadderRow,
+    LegResult,
+    Payoff,
+    build_payoff,
+    payoff_to_dict,
+)
 from analytical_core.options.chain import (
     ChainLeg,
     ChainRow,
@@ -102,4 +112,12 @@ __all__ = [
     "StrikeQuote",
     "build_strategy_book",
     "strategy_book_to_dict",
+    "BUILDER_VERSION",
+    "BuilderConfig",
+    "BuilderLegInput",
+    "LadderRow",
+    "LegResult",
+    "Payoff",
+    "build_payoff",
+    "payoff_to_dict",
 ]

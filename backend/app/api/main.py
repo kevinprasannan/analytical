@@ -83,8 +83,10 @@ def create_app() -> FastAPI:
         daily_digest,
         event_calendar,
         fvg_grid,
+        fyers,
         gann_cycles,
         gap_fade_study,
+        gold,
         golden_cross_grid,
         health,
         index_constituents,
@@ -100,6 +102,7 @@ def create_app() -> FastAPI:
         quote,
         runs,
         scores,
+        structure_grid,
     )
 
     for r in (
@@ -125,6 +128,7 @@ def create_app() -> FastAPI:
         golden_cross_grid.router,
         fvg_grid.router,
         crt_grid.router,
+        structure_grid.router,
         gann_cycles.router,
         gap_fade_study.router,
         event_calendar.router,
@@ -132,6 +136,8 @@ def create_app() -> FastAPI:
         premium_decay.router,
         quote.router,
         astro.router,
+        gold.router,
+        fyers.router,
     ):
         app.include_router(r)
 

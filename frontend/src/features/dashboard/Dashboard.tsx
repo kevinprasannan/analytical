@@ -4,13 +4,74 @@
  * history coverage and the 5m / H1 / D1 labels. A health strip on top says at a
  * glance whether the data is fresh and complete. Options live in the option
  * chain, not here. */
-import { Link } from "react-router-dom";
-import { useBoard, useCalendarStatus, useConfig, useHealthReady } from "@/api/queries";
+import { useEffect, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import {
+  exchangeFyersAuthCode,
+  useBoard,
+  useCalendarStatus,
+  useConfig,
+  useHealthReady,
+} from "@/api/queries";
 import { istSessionWindow } from "@/lib/marketClock";
 import type { BoardRow, SignalLabel } from "@/api/generated/schema";
 import { Badge, DataTable, Empty, LabelChip, ProblemError, Skeleton } from "@/components/primitives";
 import { LastUpdated } from "@/components/LastUpdated";
 import { DASH, num, relTime } from "@/lib/format";
+
+// owner, after three real consecutive "invalid auth code" rejections on a
+// manual copy-paste Fyers login (docs/17): the one-time auth_code is almost
+// certainly consumed well inside the time a human needs to copy it out of
+// the browser and paste it into chat. `/dashboard` is Fyers' (and Upstox's)
+// own registered OAuth redirect target — this fires the exchange the
+// instant the redirect lands here, server-side, no human round-trip at
+// all. Strips the query string immediately after reading it (via
+// setSearchParams) regardless of outcome, so a page refresh never re-sends
+// an already-consumed code.
+function FyersAuthCapture() {
+  const [params, setParams] = useSearchParams();
+  const authCode = params.get("auth_code");
+  const [state, setState] = useState<"idle" | "pending" | "ok" | "error">("idle");
+  const [message, setMessage] = useState("");
+  const firedFor = useRef<string | null>(null); // guards against a double-mount re-firing the same code
+
+  useEffect(() => {
+    if (!authCode || firedFor.current === authCode) return;
+    firedFor.current = authCode;
+    setState("pending");
+    // drop auth_code/s/code/state from the URL right away — the code is a
+    // one-time value either way (consumed on success, dead on failure),
+    // so a page refresh must never re-send it.
+    const next = new URLSearchParams(params);
+    for (const k of ["auth_code", "s", "code", "state"]) next.delete(k);
+    setParams(next, { replace: true });
+    exchangeFyersAuthCode(authCode)
+      .then((r) => {
+        setState("ok");
+        setMessage(`Fyers token stored (issued ${r.issued_at}, auth_state=${r.auth_state}).`);
+      })
+      .catch((err: unknown) => {
+        setState("error");
+        setMessage(err instanceof Error ? err.message : "Fyers token exchange failed.");
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authCode]);
+
+  if (state === "idle") return null;
+  return (
+    <div
+      className={`rounded border px-3 py-2 text-sm ${
+        state === "ok"
+          ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+          : state === "error"
+            ? "border-rose-300 bg-rose-50 text-rose-800"
+            : "border-slate-300 bg-slate-50 text-slate-600"
+      }`}
+    >
+      {state === "pending" ? "Exchanging Fyers login code…" : message}
+    </div>
+  );
+}
 
 const fmtPrice = (v: number | null) =>
   v == null ? DASH : v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -66,6 +127,7 @@ export function Dashboard() {
 
   return (
     <div className="space-y-4">
+      <FyersAuthCapture />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-baseline gap-3">
           <h1 className="text-lg font-bold">Market</h1>

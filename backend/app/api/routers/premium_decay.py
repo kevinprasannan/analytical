@@ -35,5 +35,5 @@ def premium_decay(
         raise not_found("premium decay (no option instruments / no spot / unknown expiry)")
     payload = premium_decay_to_dict(d)
     payload["underlying_id"] = underlying_id
-    payload["expiries"] = [e.isoformat() for e in services.option_expiries(db, underlying_id)]
+    payload["expiries"] = services.option_expiries_for_display(db, underlying_id, payload["expiry"])
     return PremiumDecayResponse.model_validate(payload)

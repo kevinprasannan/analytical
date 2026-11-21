@@ -6,11 +6,13 @@
  * Descriptive; no forecast, no execution language. Tables only. */
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { useAstroDayDetail, useAstroKpTimeline, useAstroMoonDasha } from "@/api/queries";
+import { useAstroDayDetail, useAstroMoonDasha } from "@/api/queries";
 import { Badge, Panel, ProblemError, Skeleton, StatGrid } from "@/components/primitives";
 import type { Col } from "@/components/primitives";
 import { DataTable } from "@/components/primitives";
 import { LastUpdated } from "@/components/LastUpdated";
+import { KpLordsPanel } from "@/features/astro/KpLordsPanel";
+import { PlanetCell } from "@/features/astro/PlanetCell";
 import type {
   DayBadhaka,
   DayHouseGroup,
@@ -19,7 +21,6 @@ import type {
   DayShadbala,
   DayTithiShoonya,
   KpChain,
-  KpTimelineRow,
   MoonDasha,
   MoonDashaPeriod,
 } from "@/api/generated/schema";
@@ -80,6 +81,19 @@ const longDate = (d: string) =>
     month: "long",
     year: "numeric",
   });
+
+/** this date ± N calendar days, as an ISO "YYYY-MM-DD" — owner: "in that
+ * screen next previous in link button to move dates". Local-time Date
+ * math (same parsing convention as longDate above), not UTC, so this
+ * stays consistent with how this file already reads a plain date string. */
+function shiftDate(iso: string, days: number): string {
+  const d = new Date(`${iso}T00:00:00`);
+  d.setDate(d.getDate() + days);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${dd}`;
+}
 
 function Move({ v }: { v: number | null | undefined }) {
   if (v === null || v === undefined) return <span>{DASH}</span>;
@@ -348,231 +362,6 @@ function MoonDashaBasis({
         </div>
       )}
     </div>
-  );
-}
-
-const KP_END_OPTS = ["15:30", "15:40"] as const;
-const KP_LEVEL_OPTS = [
-  { id: "sub", label: "sub-lord" },
-  { id: "sub_sub", label: "sub-sub" },
-] as const;
-
-const relTone = (r: string) =>
-  r === "friend" ? "text-emerald-600" : r === "enemy" ? "text-rose-600" : "text-slate-400";
-
-const numTone = (v: number | null | undefined) =>
-  v == null ? "" : v > 0 ? "text-emerald-600" : v < 0 ? "text-rose-600" : "text-slate-500";
-
-const chainKey = (p: KpTimelineRow["lagna"], deep: boolean) =>
-  `${p.sign_lord}·${p.star_lord}·${p.sub_lord}${deep ? "·" + p.sub_sub_lord : ""}`;
-
-/** KP-chain **change brackets** for the Lagna + Moon across the session
- *  (09:00 → end) — a new row whenever either chain's lord changes at the chosen
- *  level — with the Parashari star↔sub relation within each and Lagna-sub ↔
- *  Moon-sub across, plus a collapsible session H1 bar table. Fetches its own data. */
-function KpLordsPanel({
-  date,
-  underlying,
-  hourly,
-}: {
-  date: string;
-  underlying: string;
-  hourly: DayHourBar[];
-}) {
-  const [end, setEnd] = useState<(typeof KP_END_OPTS)[number]>("15:40");
-  const [level, setLevel] = useState<"sub" | "sub_sub">("sub");
-  const [showBars, setShowBars] = useState(false);
-  const q = useAstroKpTimeline(date, end, level, underlying);
-  const rows = q.data?.rows ?? [];
-  const deep = level === "sub_sub";
-  const hasMkt = rows.some((r) => r.market);
-
-  const chainCells = (p: KpTimelineRow["lagna"], unchanged: boolean) =>
-    unchanged ? (
-      <span className="text-slate-300">〃</span>
-    ) : (
-      <span className="whitespace-nowrap font-mono">
-        {p.sign_lord_abbr}
-        <span className="text-slate-300">·</span>
-        {p.star_lord_abbr}
-        <span className="text-slate-300">·</span>
-        <b className="text-slate-800">{p.sub_lord_abbr}</b>
-        {deep && (
-          <>
-            <span className="text-slate-300">·</span>
-            {p.sub_sub_lord_abbr}
-          </>
-        )}
-        <span className={`ml-1 ${relTone(p.star_sub_relation)}`}>
-          ({p.star_sub_relation.slice(0, 3)})
-        </span>
-      </span>
-    );
-
-  const seg = `sign·star·sub${deep ? "·sub-sub" : ""}`;
-
-  return (
-    <Panel
-      title="KP lords — Lagna & Moon"
-      right={
-        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-          <label className="flex items-center gap-1">
-            09:00 →
-            <select
-              className="rounded border border-slate-300 bg-white px-1.5 py-1 text-sm text-slate-800"
-              value={end}
-              onChange={(e) => setEnd(e.target.value as (typeof KP_END_OPTS)[number])}
-            >
-              {KP_END_OPTS.map((o) => (
-                <option key={o} value={o}>
-                  {o} IST
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="inline-flex overflow-hidden rounded border border-slate-300">
-            {KP_LEVEL_OPTS.map((o) => (
-              <button
-                key={o.id}
-                type="button"
-                onClick={() => setLevel(o.id)}
-                className={`px-2 py-1 ${o.id !== "sub" ? "border-l border-slate-200" : ""} ${
-                  level === o.id ? "bg-slate-700 text-white" : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                {o.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      }
-    >
-      <p className="mb-2 max-w-2xl text-sm text-slate-500">
-        A <b>change bracket</b> — one row per stretch of the session — starts whenever the KP
-        chain <b>{seg}</b> lord (abbreviations) of the <b>Lagna</b> or the <b>Moon</b> changes at
-        the chosen level. The Lagna moves ~1° every 4 min so its sub lord turns over through the
-        day; the Moon barely moves (〃 = unchanged from the row above).{" "}
-        <span className={relTone("friend")}>friend</span> /{" "}
-        <span className="text-slate-400">neut</span> /{" "}
-        <span className={relTone("enemy")}>enemy</span> is the Parashari natural relation
-        (star ↔ sub in each chain). <b>houses (sign·star·sub)</b> is the whole-sign house{" "}
-        <b>from the Lagna</b> (ascendant = 1) of the Lagna chain's sign, star and sub lord
-        grahas — e.g. <span className="font-mono">11-9-10</span>. <b>mkt O→C</b> is the index's
-        open→close move over that bracket and <b>price</b> its close (when M1 bars exist).
-        Descriptive — no signal.
-      </p>
-
-      {q.isLoading && !q.data && <Skeleton rows={8} />}
-      {q.error && <ProblemError error={q.error} onRetry={() => q.refetch()} />}
-
-      {rows.length > 0 && (
-        <div className="max-h-[28rem] overflow-auto">
-          <table className="w-full text-xs tabular-nums">
-            <thead className="sticky top-0 bg-white text-slate-400">
-              <tr className="border-b border-slate-200">
-                <th className="px-2 py-1 text-left">IST bracket</th>
-                <th className="px-2 py-1 text-left">Lagna — {seg} (star↔sub)</th>
-                <th className="px-2 py-1 text-left">Moon — {seg} (star↔sub)</th>
-                <th
-                  className="px-2 py-1 text-left"
-                  title="whole-sign house from the Lagna (asc = 1) of the sign / star / sub lord grahas"
-                >
-                  houses (sign·star·sub)
-                </th>
-                {hasMkt && <th className="px-2 py-1 text-right">mkt O→C</th>}
-                {hasMkt && <th className="px-2 py-1 text-right">price</th>}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r, i) => {
-                const prev = rows[i - 1];
-                const lh = r.lagna_houses;
-                return (
-                  <tr key={r.start} className="border-b border-slate-100">
-                    <td className="px-2 py-1 font-mono text-slate-600">
-                      {r.start}–{r.end}
-                    </td>
-                    <td className="px-2 py-1">
-                      {chainCells(
-                        r.lagna,
-                        !!prev && chainKey(prev.lagna, deep) === chainKey(r.lagna, deep),
-                      )}
-                    </td>
-                    <td className="px-2 py-1">
-                      {chainCells(
-                        r.moon,
-                        !!prev && chainKey(prev.moon, deep) === chainKey(r.moon, deep),
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-2 py-1 font-mono text-slate-700">
-                      {lh.sign ?? DASH}-{lh.star ?? DASH}-{lh.sub ?? DASH}
-                    </td>
-                    {hasMkt && (
-                      <td className={`px-2 py-1 text-right font-mono ${numTone(r.market?.change)}`}>
-                        {r.market
-                          ? `${signed(r.market.change, 1)}${
-                              r.market.change_pct != null
-                                ? ` (${signed(r.market.change_pct, 2)}%)`
-                                : ""
-                            }`
-                          : DASH}
-                      </td>
-                    )}
-                    {hasMkt && (
-                      <td className="px-2 py-1 text-right font-mono text-slate-500">
-                        {r.market ? num(r.market.close, 1) : DASH}
-                      </td>
-                    )}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {hourly.length > 0 && (
-        <div className="mt-3">
-          <button
-            type="button"
-            onClick={() => setShowBars((v) => !v)}
-            className="flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-800"
-            aria-expanded={showBars}
-          >
-            <span className={`inline-block text-[10px] text-slate-400 ${showBars ? "rotate-90" : ""}`}>
-              ▶
-            </span>
-            market data — session H1 bars
-          </button>
-          {showBars && (
-            <div className="mt-1 overflow-x-auto">
-              <table className="w-full text-xs tabular-nums">
-                <thead className="text-slate-400">
-                  <tr className="border-b border-slate-200">
-                    <th className="px-2 py-1 text-left">IST</th>
-                    <th className="px-2 py-1 text-right">open</th>
-                    <th className="px-2 py-1 text-right">high</th>
-                    <th className="px-2 py-1 text-right">low</th>
-                    <th className="px-2 py-1 text-right">close</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {hourly.map((b) => (
-                    <tr key={b.ts} className="border-b border-slate-100">
-                      <td className="px-2 py-1 font-mono text-slate-600">{istTime(b.ts)}</td>
-                      <td className="px-2 py-1 text-right">{num(b.open, 2)}</td>
-                      <td className="px-2 py-1 text-right">{num(b.high, 2)}</td>
-                      <td className="px-2 py-1 text-right">{num(b.low, 2)}</td>
-                      <td className="px-2 py-1 text-right">{num(b.close, 2)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-    </Panel>
   );
 }
 
@@ -969,6 +758,18 @@ function SessionDashaPlot({
                 ? "#e11d48"
                 : "#334155";
           const ly = zTop + (p.row === 1 ? 22 : 11);
+          // owner — "need to show this row in the chart below" (the
+          // All-planets day log's own SP/SL/L/M flags): small dots on the
+          // planet's own tick line rather than more text, since the lane
+          // is already tight on horizontal room — rose=SP (sitting in a
+          // void rashi), fuchsia=SL (rules one), indigo=L / cyan=M
+          // (Lagna-/Moon-based badhaka sign), same colours as the
+          // All-planets tab's own tags.
+          const flagDots: string[] = [];
+          if (p.is_shoonya) flagDots.push("#e11d48");
+          if (p.is_shoonya_lord) flagDots.push("#c026d3");
+          if (p.is_badhaka_lagna) flagDots.push("#4f46e5");
+          if (p.is_badhaka_moon) flagDots.push("#0891b2");
           return (
             <g key={p.body}>
               <line
@@ -990,6 +791,9 @@ function SessionDashaPlot({
                 {GRAHA_ABBR[p.body] ?? p.body.slice(0, 2)}
                 {p.retrograde ? "℞" : ""}
               </text>
+              {flagDots.map((c, i) => (
+                <circle key={c} cx={zx(p.lon)} cy={zTop + 2.5 + i * 4} r={1.3} fill={c} />
+              ))}
             </g>
           );
         })}
@@ -1256,6 +1060,36 @@ function Seg({ value, onChange }: { value: Frame; onChange: (f: Frame) => void }
   );
 }
 
+/** The All-planets day-log row for this date — owner: "price there or not
+ * need to show planet details" (astro positions don't depend on whether a
+ * market candle/bars exist for the date, so this must render regardless of
+ * which branch of "Market — intraday"'s bars.length check is active).
+ * A small standalone component (rather than a precomputed JSX variable in
+ * `AstroDay`) so both branches can render it without a TypeScript
+ * possibly-undefined complaint on `d`. */
+function AllPlanetsThisDay({ positions }: { positions: DayPlanet[] }) {
+  if (positions.length === 0) return null;
+  return (
+    <div className="mb-3">
+      <p className="mb-2 text-xs text-slate-400">
+        All planets, this day — same row shape as the Astro page's All-planets day log —{" "}
+        <span className="text-rose-600">(SP)</span> sits in /{" "}
+        <span className="text-fuchsia-600">(SL)</span> rules a void rashi ·{" "}
+        <span className="text-indigo-600">(L)</span> Lagna- /{" "}
+        <span className="text-cyan-600">(M)</span> Moon-based badhaka sign.
+      </p>
+      <div className="flex flex-wrap gap-3">
+        {positions.map((p) => (
+          <div key={p.body}>
+            <div className="text-xs font-medium text-slate-600">{p.body}</div>
+            <PlanetCell p={p} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function AstroDay() {
   const { date = "" } = useParams();
   const [sp] = useSearchParams();
@@ -1347,6 +1181,31 @@ export function AstroDay() {
           {p.dignity && <Badge tone="muted">{p.dignity}</Badge>}
           {p.changed_retrograde && (
             <Badge tone="bad">→ {p.retrograde ? "turned retro" : "turned direct"}</Badge>
+          )}
+          {/* owner — "Market — daily candle below need to show all planet
+              position on the particular day but not showing previous
+              command also same": the same SP/SL/L/M flags already on the
+              chart's planet lane, now here too — same four colours as
+              the All-planets tab's own tags. */}
+          {p.is_shoonya && (
+            <span className="inline-flex items-center rounded bg-rose-50 px-1.5 py-0.5 text-xs font-bold text-rose-600 ring-1 ring-rose-300">
+              (SP)
+            </span>
+          )}
+          {p.is_shoonya_lord && (
+            <span className="inline-flex items-center rounded bg-fuchsia-50 px-1.5 py-0.5 text-xs font-bold text-fuchsia-600 ring-1 ring-fuchsia-300">
+              (SL)
+            </span>
+          )}
+          {p.is_badhaka_lagna && (
+            <span className="inline-flex items-center rounded bg-indigo-50 px-1.5 py-0.5 text-xs font-bold text-indigo-600 ring-1 ring-indigo-300">
+              (L)
+            </span>
+          )}
+          {p.is_badhaka_moon && (
+            <span className="inline-flex items-center rounded bg-cyan-50 px-1.5 py-0.5 text-xs font-bold text-cyan-600 ring-1 ring-cyan-300">
+              (M)
+            </span>
           )}
         </span>
       ),
@@ -1493,7 +1352,27 @@ export function AstroDay() {
         <Link to="/astro" className="text-sm text-blue-700 hover:underline">
           ← Astro
         </Link>
+        {/* owner — "in that screen next previous in link button to move
+            dates": plain calendar ±1 day (every astro day, not just
+            trading days, matching how this screen already works for any
+            date). */}
+        {date && (
+          <Link
+            to={`/astro/day/${shiftDate(date, -1)}?underlying=${underlying}`}
+            className="text-sm text-blue-700 hover:underline"
+          >
+            ← Previous
+          </Link>
+        )}
         <h1 className="text-lg font-bold">{date ? longDate(date) : "Day"}</h1>
+        {date && (
+          <Link
+            to={`/astro/day/${shiftDate(date, 1)}?underlying=${underlying}`}
+            className="text-sm text-blue-700 hover:underline"
+          >
+            Next →
+          </Link>
+        )}
         <Badge tone="muted">{underlying.replace("-INDEX", "")}</Badge>
         <Badge tone="muted">descriptive, not predictive</Badge>
         <LastUpdated q={q} />
@@ -1558,11 +1437,23 @@ export function AstroDay() {
                       bottom strip = the 09:00 IST planet places on the zodiac (℞ = retrograde,{" "}
                       <span className="text-violet-600">La</span> = lagna,{" "}
                       <span className="text-amber-600">amber</span> = running mahadasha lord linked to
-                      the lagna)
+                      the lagna; small dots on a planet's own line ={" "}
+                      <span className="text-rose-600">sits in</span> /{" "}
+                      <span className="text-fuchsia-600">rules</span> a void (Tithi Shunya) rashi,{" "}
+                      <span className="text-indigo-600">Lagna</span>-/{" "}
+                      <span className="text-cyan-600">Moon</span>-based badhaka sign — same flags as
+                      the Astro page's All-planets day log)
                     </p>
                     <SessionDashaPlot bars={bars} dasha={plotDasha} positions={d.astro.positions} />
                   </div>
                 )}
+                {/* owner — "Market — intraday below need to add that all
+                    planet particular date row here", then "good before
+                    the time one div ahead move up": right after the chart
+                    and before the hourly-bars table. Reuses the shared
+                    `PlanetCell` (extracted this turn) so this row renders
+                    identically to the Astro page's All-planets day log. */}
+                <AllPlanetsThisDay positions={d.astro.positions} />
                 {plotDasha && (
                   <p className="mb-1 text-xs text-slate-400">
                     <b>MD / AD / PD</b> = the mahadasha / antardasha / pratyantar lord running at
@@ -1573,9 +1464,15 @@ export function AstroDay() {
                 <DataTable cols={hourCols} rows={bars} rowKey={(b) => b.ts} />
               </>
             ) : (
-              <p className="text-sm text-slate-500">
-                {DASH} no {TF_LABEL[tf]} bars stored for this date (index intraday begins 2022).
-              </p>
+              <>
+                <p className="text-sm text-slate-500">
+                  {DASH} no {TF_LABEL[tf]} bars stored for this date (index intraday begins 2022).
+                </p>
+                {/* owner — "price there or not need to show planet
+                    details": astro positions don't depend on whether a
+                    price/bars exist, so this still renders here too. */}
+                <AllPlanetsThisDay positions={d.astro.positions} />
+              </>
             )}
           </Panel>
 
@@ -1702,6 +1599,13 @@ export function AstroDay() {
                 ) : undefined
               }
             >
+              <p className="mb-1 text-xs text-slate-400">
+                <span className="text-rose-600">(SP)</span> sits in /{" "}
+                <span className="text-fuchsia-600">(SL)</span> rules a void (Tithi Shunya) rashi ·{" "}
+                <span className="text-indigo-600">(L)</span> Lagna- /{" "}
+                <span className="text-cyan-600">(M)</span> Moon-based badhaka sign — same flags as
+                the chart above and the Astro page's All-planets day log.
+              </p>
               <DataTable cols={planetCols} rows={d.astro.positions} rowKey={(p) => p.body} />
             </Panel>
           )}
