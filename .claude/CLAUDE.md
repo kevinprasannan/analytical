@@ -2001,6 +2001,24 @@ the auto-memory `phase-status.md` for detail):
   index/derivatives scope; no commodity/forex source) is **narrowed** — see §3b. **Known baseline, not mine:**
   `frontend/tests/dashboard.test.tsx` fails since the initial commit (the Dashboard uses `/api/v1/board`; the MSW handlers only mock
   `/scores`).
+- **IRDAI life-insurance master data** (owner 2026-11-25 — "Insurance & Through basic web crawler
+  can we put some real data" → IRDAI industry data, "its master data for pull up and fill"; data
+  only, no UI yet). `backend/scripts/fetch_irdai_life.py` (stdlib only — `.xlsx` read as zip+XML, no
+  openpyxl) walks IRDAI's paginated "Monthly Business Figures — Life" list, downloads each "First
+  year premium of Life Insurers as at DD.MM.YYYY" `.xlsx` into git-ignored `backend/data/insurance/raw/`
+  (cached; re-runs fetch only new months), parses the English sheet — per insurer + Private/Grand
+  Total, per category (Total + 5 premium types), current-year **month** and **FY-to-date** First Year
+  Premium (₹ cr), policies, group lives, sum assured (₹ cr), FYP market share — into
+  `data/insurance/irdai_life_fyp.csv`. New table `irdai_life_new_business` (migration **`0012`**,
+  additive; identity `(as_of, entity, category)`), loader `python -m app.insurance.loader
+  load|remove` (idempotent upsert, per-month replace). **First crawl: 53 months, 8,496 rows** —
+  Apr 2023 → Oct 2026 continuous, plus 10 scattered 2020–23 months (IRDAI's older files are `.xls`/PDF,
+  not parsed — would need `xlrd`). Verified every month reconciles exactly: insurers sum to IRDAI's
+  Grand Total, categories sum to each insurer's Total (e.g. Oct 2026 FY-to-date ₹2,88,518 cr, LIC
+  58.8% share). Insurer names are stored as printed that month (IRDAI renames over time). Tests:
+  `tests/test_irdai_life_parse.py` (4, pure, synthetic xlsx incl. the 2022-23 "Premium" header
+  variant); `test_db_schema.py` counts 29→30 / 37→39. **Migration applied to the live DB 2026-12-06** (owner request, after a `pg_dump` backup). Not wired into the worker.
+- **Paper trading — steps 1–3 of 4** (owner-authorised 2026-12-06, `docs/18`, decision 15 extended — see §3b): pure core `app/paper/` — `charges` (Fyers-style per-fill table, GST 18% of brokerage+exchange+SEBI+IPFT, buy-only stamp duty, DP on delivery/MTF sells, MTF interest via the real slab table), `rules` (owner's starting rules; exits never blocked), `ledger` (fills -> average-cost positions, realised P&L, capital in use), `autoclose` (stop / target / 15:15 square-off; stop wins a tie). `tests/test_paper_core.py` 21 pass, ruff/black clean. Default charge rates are the published rate card as understood, **not yet checked against a real contract note**. Step 2 (same day): migration `0013` (`paper_accounts` / `paper_orders` incl. rejected + violations / `paper_fills` / `paper_position_levels` — **applied to the live DB 2026-12-06** at the owner's request, after a `pg_dump` backup; `GET /paper/account` live-verified 200), `app/paper/market.py` (F&O by tracked `contract_key`, stocks by NSE symbol → `NSE_EQ|ISIN` from the local Upstox master; live LTP, M1-close fallback; option expiry rank + strikes-from-ATM), `app/paper/service.py` (place / close / set stop-target / auto-close / account, positions, fills, stats), 8 endpoints under `/api/v1/paper/*` (`docs/07` §4.29; 503 until 0013 exists; a rule breach is a 200 `accepted=false`), worker job `analytical-paper-autoclose` (60 s, in session, toggle `paper_autoclose`). `tests/test_paper_service_db.py` 7 DB-marked (not run locally — no test DB); backend 943 pass; ruff/black clean. Live read-only check: IRCTC → `NSE_EQ|INE335Y01020` ₹445.15, NIFTY 25700 CE resolved rank 1 / 0 strikes from ATM / lot 65 ₹167. Step 3 (same day): `/paper` screen (`frontend/src/features/paper/PaperTrading.tsx`, nav link "Paper") — account + rule usage, order form (tracked F&O pickers / NSE stock symbol), open positions with inline stop/target + close, stats, orders incl. blocked, fills with charge breakdown, editable rules — plus a "Paper-trade these legs" panel in the strategy builder (`PaperLegs.tsx`). `vite build` clean, no new tsc errors, vitest 39/40 baseline; not screenshot-verified (no Playwright here). (The migration has since been applied.) Next: step 4, a live market-day check against a real contract note.
 - **Options: chain-only** (owner-authorised 2026-09-01). Tracked NIFTY /
   BANKNIFTY / SENSEX option contracts (ATM ± `strike_window`, next
   `max_expiries`) ingest M1 + OI only and, in ANALYZE, run **only**
@@ -4091,6 +4109,17 @@ the auto-memory `phase-status.md` for detail):
   90, still editable). `tsc -p`/`vite build` clean; `vitest` 39/40
   (same baseline); the running `:5173` preview confirmed serving the
   exact rebuilt bundle.
+- **Aggregate / Market Profile gap fixes** (2026-12-06, after the owner found "no hourly
+  bars stored" for 25 Nov–4 Dec). (1) `BackfillService._plan` now fetches M1 from the
+  most-lagging of the M1/M5/M15/H1 watermarks (INDEX/FUTURE only) — an M1-only run no
+  longer leaves a permanent aggregate hole; the regular cycle self-heals within its
+  lookback (`docs/02` §3). 3 new tests in `test_backfill.py` (the lagging-watermark one
+  fails on the old code). (2) New catch-up command `python -m app.analysis.mp_backfill`
+  for past Market Profile sessions the cycle (today-only) never built; the cycle and the
+  command share `app.analysis.mp_sessions.build_and_store_session` (`docs/05` §10). 4 new
+  pure tests (`test_mp_sessions.py`); backend 950 pass. A live `--days 30 --dry-run` found
+  22 missing sessions (9 & 20 Nov everywhere, 16–20 Nov on the Jan futures) — **not yet
+  written; the owner runs it without `--dry-run`.**
 
 Not done: live Upstox checkpoints A–G (need a real token); frontend
 build/lint/test; **Phase S — S3/S4** (real Upstox WS adapter once `docs/11` §5
@@ -4120,7 +4149,7 @@ naming it** — this discipline stays regardless of phase.
 | 12 | Architecture: **modular monolith**. No microservices, no Kafka, no Kubernetes, no ML infra. |
 | 13 | The deterministic **analysis + scoring engine (`analytical_core`) is pure** — no FastAPI, no SQLAlchemy, no IO. It receives series + parameters; scoring receives `instrument_type` + `expected_analyses` **as data**. |
 | 14 | Architecture must leave room for: backtesting, charts, alerts, more providers, more instruments, ML, AI explanations, mobile. Seams listed in `docs/02` §7 / `docs/10`. |
-| 15 | **Analytical decision-support only.** No brokerage orders, no automated execution. **BUY/SELL output narrowed 2026-09-03 (owner):** still barred from the scoring engine, the analyses, and every other screen; *permitted only* in the OI-based option-strategy resource (`analytical_core.options.strategy` + `GET /instruments/{id}/option-strategies` + the `StrategyBook` panel), which returns illustrative structures with per-leg BUY/SELL + ratio and a mandatory "not advice / not an order" disclaimer. No order placement, ever. **Extended 2026-09-21 (owner):** the same exception now also covers the user-driven strategy builder (`analytical_core.options.builder` + `POST /instruments/{id}/option-strategies/payoff` + the `/instruments/:id/strategy-builder` screen) — the user enters their own legs; nothing is suggested or ordered. See §3b. |
+| 15 | **Analytical decision-support only.** No brokerage orders, no automated execution. **BUY/SELL output narrowed 2026-09-03 (owner):** still barred from the scoring engine, the analyses, and every other screen; *permitted only* in the OI-based option-strategy resource (`analytical_core.options.strategy` + `GET /instruments/{id}/option-strategies` + the `StrategyBook` panel), which returns illustrative structures with per-leg BUY/SELL + ratio and a mandatory "not advice / not an order" disclaimer. No order placement, ever. **Extended 2026-09-21 (owner):** the same exception now also covers the user-driven strategy builder (`analytical_core.options.builder` + `POST /instruments/{id}/option-strategies/payoff` + the `/instruments/:id/strategy-builder` screen) — the user enters their own legs; nothing is suggested or ordered. **Extended 2026-12-06 (owner) — paper trading:** the user enters simulated trades (`app/paper/`, `docs/18`); the app may auto-close a paper position only on the user's own stop / target / square-off rules, never opens one, and never sends anything to a broker. Live trading is future work needing its own authorisation. See §3b. |
 | 16 | **Analysis applicability is per instrument type**, defined by the matrix in `docs/04` §4. `NOT_APPLICABLE` ≠ `INSUFFICIENT_DATA`. |
 | 17 | **Analysis scope model** (`docs/12`): `PER_TIMEFRAME / SESSION / SNAPSHOT`. Invalid timeframe values are never used to represent session or snapshot analyses. |
 | 18 | **Exactly one `analysis_run` per execution cycle**, covering INGEST + ANALYZE + SCORE, with per-phase and per-instrument status. |
@@ -4388,3 +4417,4 @@ is "done" (`docs/09` §6). The e2e worker-cycle test is a Phase 6 exit gate.
 | `docs/16-BACKTESTING.md` | Bounded first backtest (owner-authorised 2026-09-04, narrows decision 23): the **opening-range-breakout (ORB)** study — pure `analytical_core.backtest.orb`, `GET /instruments/{id}/backtest/orb`, `/instruments/:id/backtest` screen. Configurable range / breakout windows + `measure_until` + target multiples over M1/M15 index bars; per-target hit-rates, stop rate, weekday split. Computed on read, not persisted, descriptive — no signal/label/BUY-SELL. Not a general framework. |
 | `docs/14-MARKET-PROFILE-EVENTS.md` | Phase 4 event layer extending `docs/05` §10: pure `analytical_core.market_profile.events` — FACTS→EVENTS→CLASSIFICATION with lifecycle, strength, no look-ahead. MVP event set (`MP-nnn`). Owner-authorised 2026-08-31; slices 1/3/4 done (engine + cycle wiring + `market_profile_sessions.events` blob + API + panel); slice-2 catalogue completeness / VOLUME basis / composites / FUT-as-profile-of-record are future work. |
 | `docs/17-FYERS-CHARGES.md` | Owner-authorised 2026-10-24: a new, isolated module, `app/fyers/` — the owner's own Fyers trading account, read-only, strictly scoped to **charges + MTF interest reporting** (no orders, no P&L, no signals). Not a `MarketDataProvider`; own daily OAuth (06:30 IST expiry), own tables (`fyers_trades`/`fyers_charges`/`fyers_ledger_entries`, migration `0009`), own CLI (`analytical-fyers`). `GET /fyers/charges`, `/fyers/mtf-interest`, `/fyers/charges/by-symbol` (estimated), `/fyers` screen. |
+| `docs/18-PAPER-TRADING.md` | Owner-authorised 2026-12-06: simulated trading — user-entered trades only, owner-set pre-trade rules, Fyers-style charges, auto-close on the user's own stop / target / square-off. No broker orders; live trading is future work. Pure core `app/paper/`, tables (migration `0013`, applied 2026-12-06), API, worker auto-close and `/paper` screen built; live-session check pending. |
