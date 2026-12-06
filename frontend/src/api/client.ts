@@ -62,6 +62,10 @@ export const api = {
       headers: { ...headers(true), ...extraHeaders },
       body: JSON.stringify(body),
     }).then((r) => parse<T>(r)),
+  put: <T>(path: string, body: unknown) =>
+    fetch(url(path), { method: "PUT", headers: headers(true), body: JSON.stringify(body) }).then(
+      (r) => parse<T>(r),
+    ),
   del: <T>(path: string, query?: Query) =>
     fetch(url(path, query), { method: "DELETE", headers: headers() }).then((r) => parse<T>(r)),
 };

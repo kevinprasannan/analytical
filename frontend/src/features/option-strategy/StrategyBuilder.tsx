@@ -18,6 +18,7 @@ import type { BuilderLegIn, PayoffLadderRow, PayoffRequest } from "@/api/generat
 import { DASH, int, num } from "@/lib/format";
 import { newId, SavedStrategies, type Row, type Snapshot } from "./SavedStrategies";
 import { SwapCompare } from "./SwapCompare";
+import { PaperLegs } from "./PaperLegs";
 
 /** The auto-saved working draft: the snapshot plus which saved strategy it came from. */
 interface Saved extends Snapshot {
@@ -616,6 +617,14 @@ function Builder({ uid }: { uid: number }) {
           onApply={setRows}
         />
       )}
+
+      <PaperLegs
+        rows={rows}
+        underlying={inst.data?.symbol}
+        expiry={expiry ?? ch?.expiry ?? undefined}
+        lotSize={lotN ?? p?.lot_size ?? undefined}
+        ltpOf={ltpOf}
+      />
 
       {q.error && <ProblemError error={q.error} onRetry={() => q.refetch()} />}
       {q.isLoading && rows.length > 0 && !p && <Skeleton rows={6} />}

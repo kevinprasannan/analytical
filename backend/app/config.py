@@ -121,6 +121,15 @@ class Settings(BaseSettings):
         "is a normal daily occurrence here, not an error, and the tick is skipped quietly "
         "until the owner re-authenticates. Set false to keep sync fully manual.",
     )
+    paper_autoclose: bool = Field(
+        default=True,
+        description="`analytical-worker serve` checks open paper-trading positions every "
+        "`paper_autoclose_interval_seconds` in session and closes those whose user-set "
+        "stop-loss / target / square-off has triggered (docs/18). Simulated only.",
+    )
+    paper_autoclose_interval_seconds: int = Field(
+        default=60, description="How often the paper auto-close job runs (in session)."
+    )
     fyers_sync_interval_seconds: int = Field(
         default=6 * 3600,
         description="How often the worker's Fyers sync job runs (also once on start).",

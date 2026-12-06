@@ -36,7 +36,7 @@ def test_all_tables_compile_for_postgres():
     # + ohlcv_bars_archive/open_interest_archive (docs/03, app/ops/archive.py)
     # + fyers_trades/fyers_charges/fyers_ledger_entries/fyers_realized_pnl (docs/17)
     # + irdai_life_new_business (insurance master data, 0012)
-    assert len(m.Base.metadata.sorted_tables) == 30
+    assert len(m.Base.metadata.sorted_tables) == 34  # +4 paper_* (0013)
     _ddl()  # must not raise
 
 
@@ -107,8 +107,9 @@ def test_offline_migration_renders_sql():
     # alembic_version + additive migrations that re-emit under IF NOT
     # EXISTS: 0002 (2), 0003 (1), 0005 index_weights (1), 0008
     # ohlcv_bars_archive/open_interest_archive (2), 0009 fyers (3),
-    # 0011 fyers_realized_pnl (1), 0012 irdai_life_new_business (1)
-    assert out.count("CREATE TABLE ") == 39
+    # 0011 fyers_realized_pnl (1), 0012 irdai_life_new_business (1),
+    # 0013 paper_accounts/orders/fills/position_levels (4)
+    assert out.count("CREATE TABLE ") == 47
 
 
 # --- DB: live catalog --------------------------------------------------

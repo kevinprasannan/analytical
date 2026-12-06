@@ -967,4 +967,91 @@ class IrdaiLifeNewBusiness(Base):
     loaded_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
+class PaperAccount(Base):
+    """Paper-trading account (owner-authorised 2026-12-06, docs/18). Simulated only — nothing
+    here is ever sent to a broker. ``rules`` is the owner-editable ``app.paper.rules.RuleConfig``
+    as a dict (missing keys = defaults)."""
+
+    __tablename__ = "paper_accounts"
+
+    id: Mapped[int] = _pk()
+    name: Mapped[str] = mapped_column(String(64), nullable=False, server_default="default")
+    starting_capital: Mapped[Decimal] = mapped_column(Numeric(20, 2), nullable=False)
+    rules: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
+class PaperOrder(Base):
+    """Every paper order request — accepted (``FILLED``) or blocked (``REJECTED`` with the
+    rules it broke in ``violations``). ``source`` is ``MANUAL`` or the auto-close reason."""
+
+    __tablename__ = "paper_orders"
+    __table_args__ = (Index("ix_paper_orders_account_created", "account_id", "created_at"),)
+
+    id: Mapped[int] = _pk()
+    account_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("paper_accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    product: Mapped[str] = mapped_column(String(16), nullable=False)
+    side: Mapped[str] = mapped_column(String(4), nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    limit_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    ltp: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    fill_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    stop_loss: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    target: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    status: Mapped[str] = mapped_column(String(12), nullable=False)
+    is_entry: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, server_default="MANUAL")
+    violations: Mapped[list | None] = mapped_column(JSONB)
+    instrument_id: Mapped[int | None] = mapped_column(Integer)
+    provider_symbol: Mapped[str | None] = mapped_column(String(64))
+    note: Mapped[str | None] = mapped_column(Text)
+
+
+class PaperFill(Base):
+    """One executed paper fill — the source of truth positions / P&L are replayed from."""
+
+    __tablename__ = "paper_fills"
+    __table_args__ = (Index("ix_paper_fills_account_ts", "account_id", "ts"),)
+
+    id: Mapped[int] = _pk()
+    account_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("paper_accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    order_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("paper_orders.id", ondelete="CASCADE"), nullable=False
+    )
+    ts: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    product: Mapped[str] = mapped_column(String(16), nullable=False)
+    side: Mapped[str] = mapped_column(String(4), nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False)
+    charges: Mapped[Decimal] = mapped_column(Numeric(20, 2), nullable=False)
+    charge_breakdown: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    close_reason: Mapped[str | None] = mapped_column(String(16))
+
+
+class PaperPositionLevel(Base):
+    """The user's stop-loss / target on an open paper position (one row per symbol; deleted
+    when the position goes flat). Read by the worker's auto-close job."""
+
+    __tablename__ = "paper_position_levels"
+    __table_args__ = (
+        UniqueConstraint("account_id", "symbol", name="paper_position_levels_identity"),
+    )
+
+    id: Mapped[int] = _pk()
+    account_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("paper_accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    stop_loss: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    target: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    updated_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
 ALL_TABLES = tuple(Base.metadata.sorted_tables)

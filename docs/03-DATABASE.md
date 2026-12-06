@@ -474,6 +474,14 @@ instrument row or its history, just flips `is_tracked` to `false`.
   `app.ops.archive` run against the shared `127.0.0.1:5432` instance are
   the owner's to execute, not run automatically by Claude.
 
+### 5.10 Paper trading (migration `0013`, spec: `docs/18`)
+`paper_accounts` (starting capital, rule config JSONB), `paper_orders` (every request —
+`FILLED` or `REJECTED` + `violations` JSONB; `is_entry`; `source` MANUAL / STOP_LOSS /
+TARGET / SQUARE_OFF), `paper_fills` (source of truth — positions and P&L are replayed from
+it; per-fill `charges` + `charge_breakdown`), `paper_position_levels` (stop / target per
+open symbol, unique `(account_id, symbol)`, deleted when flat). Simulated data only; no
+link to any broker.
+
 ## 6. Retention (V1 defaults, configurable; strategic directive 22)
 
 | Data | Retention |

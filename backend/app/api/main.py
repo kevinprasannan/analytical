@@ -95,6 +95,7 @@ def create_app() -> FastAPI:
         meta,
         oi_movers,
         oi_pulse,
+        paper,
         option_chain,
         option_strategy,
         pivots,
@@ -138,6 +139,7 @@ def create_app() -> FastAPI:
         astro.router,
         gold.router,
         fyers.router,
+        paper.router,
     ):
         app.include_router(r)
 

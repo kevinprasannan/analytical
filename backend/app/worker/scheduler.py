@@ -36,6 +36,7 @@ _ASTRO_JOB_ID = "analytical-astro-catchup"
 _ROLL_JOB_ID = "analytical-universe-roll"
 _BACKUP_JOB_ID = "analytical-db-backup"
 _FYERS_SYNC_JOB_ID = "analytical-fyers-sync"
+_PAPER_JOB_ID = "analytical-paper-autoclose"
 
 
 def run_astro_catch_up(settings: Settings | None = None) -> None:
@@ -135,6 +136,40 @@ def run_fyers_sync(settings: Settings | None = None) -> dict[str, int] | None:
         return None
 
 
+def run_paper_autoclose(settings: Settings | None = None) -> int | None:
+    """Timer job (docs/18): close open **paper** positions whose user-set stop-loss / target /
+    square-off time has triggered. Simulated only — never contacts a broker, never opens a
+    position. A no-op outside the NSE session or when no paper account exists yet. Never
+    raises into the scheduler; returns the number of exits placed."""
+    settings = settings or get_settings()
+    try:
+        from sqlalchemy import inspect, select
+
+        from app.db import models as m
+        from app.paper.service import in_session, run_autoclose
+
+        if not in_session(datetime.now(UTC)):
+            return 0
+        with session_scope(settings) as session:
+            if not inspect(session.bind).has_table("paper_accounts"):
+                return 0  # migration 0013 not applied yet
+            if session.execute(select(m.PaperAccount.id).limit(1)).scalar() is None:
+                return 0
+            results = run_autoclose(session)
+        for r in results:
+            _LOG.info(
+                "paper auto-close",
+                symbol=r.order.symbol,
+                reason=r.order.source,
+                status=r.order.status,
+                price=str(r.order.fill_price),
+            )
+        return len(results)
+    except Exception as exc:  # pragma: no cover - defensive; keep the loop alive
+        _LOG.error("paper auto-close failed", error=repr(exc))
+        return None
+
+
 def build_scheduler(
     run_once: Callable[[], object],
     settings: Settings | None = None,
@@ -191,6 +226,16 @@ def build_scheduler(
             max_instances=1,
             coalesce=True,
             misfire_grace_time=900,
+        )
+    if settings.paper_autoclose:
+        scheduler.add_job(
+            lambda: run_paper_autoclose(settings),
+            trigger="interval",
+            seconds=settings.paper_autoclose_interval_seconds,
+            id=_PAPER_JOB_ID,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=30,
         )
     return scheduler
 

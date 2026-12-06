@@ -293,6 +293,17 @@ request named the ladder's "step" control specifically), `window_up` / `window_d
 
 The five series are `INDEX`-type instruments (`GOLD-USD-INDEX`, `GOLD-INR-INDEX`, `USDINR-INDEX`, `GOLDBEES-INDEX`, `MCXGOLD-INDEX`) that are **untracked and inactive** — the worker never ingests, analyses or scores them and there is no provider mapping — loaded by `python -m app.gold.loader load` (`docs/DEVELOPMENT.md`). Because they are ordinary instruments with D1 bars, **every `/astro/*` endpoint accepts their `contract_key` as `underlying`** (planet-transit study, patterns, day log, periods, multi-planet…). `GOLD-USD`, `GOLD-INR` and `USDINR` hold **one price per day** (a fix / close): stored as `O=H=L=C`, so their High–Low range % is 0 and "gap" equals the day's whole move; `GOLDBEES` and `MCXGOLD` carry real OHLC + volume.
 
+### 4.29 Paper trading (owner-authorised 2026-12-06, spec: `docs/18`)
+Simulated only — no broker order is ever sent. `GET /paper/account` (equity, realised /
+unrealised / day P&L, charges, MTF interest accrued, capital in use, rule usage, rules);
+`PUT /paper/rules` (any subset of the rule config); `POST /paper/orders` (`symbol`,
+`product` OPTION|FUTURE|EQ_DELIVERY|EQ_INTRADAY|EQ_MTF, `side`, `qty`, optional
+`limit_price` / `stop_loss` / `target`) — a rule breach is a **200** with `accepted=false`
+and `order.violations[]`, an unknown symbol a 422; `GET /paper/orders?status=`;
+`GET /paper/positions`; `PATCH /paper/positions/{symbol}` (stop / target);
+`POST /paper/positions/{symbol}/close`; `GET /paper/fills`; `GET /paper/stats`. Every
+endpoint returns 503 until migration `0013` is applied.
+
 ## 5. Payload notes
 
 - Analysis `result` payloads are exactly the engine contract (`docs/05` §14),

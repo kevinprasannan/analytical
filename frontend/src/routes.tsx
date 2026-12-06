@@ -16,6 +16,7 @@ import { Backtest } from "@/features/backtest/Backtest";
 import { AstroStudy } from "@/features/astro/AstroStudy";
 import { GoldDaily } from "@/features/gold/GoldDaily";
 import { FyersCharges } from "@/features/fyers/FyersCharges";
+import { PaperTrading } from "@/features/paper/PaperTrading";
 import { AstroDay } from "@/features/astro/AstroDay";
 import { RunsList } from "@/features/runs/RunsList";
 import { RunDetailView } from "@/features/runs/RunDetailView";
@@ -45,6 +46,7 @@ const routes = [
   { path: "astro", element: <AstroStudy /> },
   { path: "gold", element: <GoldDaily /> },
   { path: "fyers", element: <FyersCharges /> },
+  { path: "paper", element: <PaperTrading /> },
   { path: "astro/day/:date", element: <AstroDay /> },
   { path: "*", element: <Navigate to="/dashboard" replace /> },
 ];

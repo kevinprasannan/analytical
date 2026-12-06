@@ -15,6 +15,7 @@ const NAV = [
   { to: "/astro", label: "Astro" },
   { to: "/gold", label: "Gold" },
   { to: "/fyers", label: "Fyers" },
+  { to: "/paper", label: "Paper" },
 ];
 
 export function Header() {

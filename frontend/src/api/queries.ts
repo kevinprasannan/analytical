@@ -3,6 +3,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import { istSessionWindow } from "@/lib/marketClock";
 import type {
+  PaperAccountOut,
+  PaperFillOut,
+  PaperLevelsIn,
+  PaperOrderIn,
+  PaperOrderOut,
+  PaperOrderResponse,
+  PaperPositionOut,
+  PaperRulesIn,
+  PaperStatsOut,
   AnalysisRuns,
   AnalysisSeries,
   OrbBacktestParams,
@@ -1471,5 +1480,91 @@ export const usePatchConfig = () => {
     mutationFn: (patch: Record<string, unknown>) =>
       api.patch<ConfigPatchResponse>("/config", patch),
     onSuccess: () => qc.invalidateQueries({ queryKey: k.config }),
+  });
+};
+
+// ---------------------------------------------------------------- paper trading (docs/18)
+// Simulated only — nothing here reaches a broker. Live views refetch every 15 s.
+const PAPER_LIVE_MS = 15_000;
+
+export const usePaperAccount = () =>
+  useQuery({
+    queryKey: ["paper", "account"] as const,
+    queryFn: () => api.get<PaperAccountOut>("/paper/account"),
+    refetchInterval: PAPER_LIVE_MS,
+    retry: false,
+  });
+
+export const usePaperPositions = () =>
+  useQuery({
+    queryKey: ["paper", "positions"] as const,
+    queryFn: () => api.get<PaperPositionOut[]>("/paper/positions"),
+    refetchInterval: PAPER_LIVE_MS,
+    retry: false,
+  });
+
+export const usePaperOrders = (status?: "FILLED" | "REJECTED") =>
+  useQuery({
+    queryKey: ["paper", "orders", status ?? "all"] as const,
+    queryFn: () => api.get<PaperOrderOut[]>("/paper/orders", { status, limit: 200 }),
+    refetchInterval: PAPER_LIVE_MS,
+    retry: false,
+  });
+
+export const usePaperFills = () =>
+  useQuery({
+    queryKey: ["paper", "fills"] as const,
+    queryFn: () => api.get<PaperFillOut[]>("/paper/fills", { limit: 500 }),
+    refetchInterval: PAPER_LIVE_MS,
+    retry: false,
+  });
+
+export const usePaperStats = () =>
+  useQuery({
+    queryKey: ["paper", "stats"] as const,
+    queryFn: () => api.get<PaperStatsOut>("/paper/stats"),
+    refetchInterval: PAPER_LIVE_MS,
+    retry: false,
+  });
+
+const usePaperInvalidate = () => {
+  const qc = useQueryClient();
+  return () => qc.invalidateQueries({ queryKey: ["paper"] });
+};
+
+export const usePlacePaperOrder = () => {
+  const done = usePaperInvalidate();
+  return useMutation({
+    mutationFn: (body: PaperOrderIn) => api.post<PaperOrderResponse>("/paper/orders", body),
+    onSuccess: done,
+  });
+};
+
+export const useClosePaperPosition = () => {
+  const done = usePaperInvalidate();
+  return useMutation({
+    mutationFn: (symbol: string) =>
+      api.post<PaperOrderResponse>(`/paper/positions/${encodeURIComponent(symbol)}/close`, {}),
+    onSuccess: done,
+  });
+};
+
+export const useSetPaperLevels = () => {
+  const done = usePaperInvalidate();
+  return useMutation({
+    mutationFn: (v: { symbol: string } & PaperLevelsIn) =>
+      api.patch<PaperPositionOut>(`/paper/positions/${encodeURIComponent(v.symbol)}`, {
+        stop_loss: v.stop_loss ?? null,
+        target: v.target ?? null,
+      }),
+    onSuccess: done,
+  });
+};
+
+export const useUpdatePaperRules = () => {
+  const done = usePaperInvalidate();
+  return useMutation({
+    mutationFn: (body: PaperRulesIn) => api.put<PaperAccountOut>("/paper/rules", body),
+    onSuccess: done,
   });
 };
