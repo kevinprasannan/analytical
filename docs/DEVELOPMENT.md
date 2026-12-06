@@ -51,13 +51,13 @@ coding.
 The app is single-user with no server auth, so anything shared must not reach the write
 endpoints (`PATCH /config`, `POST`/`DELETE /instruments`, `POST /runs`) or the machine's files.
 
-**Never share the Vite dev server.** Vite 6.0.3 (the pinned version) has a file-read bypass:
+**Never share the Vite dev server.** Vite 6.0.3 (pinned until 2026-12-06) had a file-read bypass:
 `/@fs/<abs path>?import&raw??` returned `backend/pyproject.toml` from *outside* the frontend
 folder (verified 2026-09-21), so anyone who can reach the dev server can read
 `backend/.secrets/upstox_token.json`. The shared instance on **:5173 is `vite preview` of the
 built app** — static files only, no `/@fs` route. Develop on a separate localhost-only port
 (`npm run dev -- --host 127.0.0.1 --port 5174`; add `VITE_SHARE_MODE=0` for Playwright).
-Upgrading Vite to a patched 6.x fixes the dev server but is a dependency change (owner sign-off).
+**Upgraded to Vite 6.4.6 on 2026-12-06** (owner sign-off): every variant of the trick now returns 403 with no file content. Keep sharing only the preview anyway — the dev server is still meant for localhost.
 
 Layers (all in `frontend/vite.config.ts`, applied to both the dev and preview servers):
 

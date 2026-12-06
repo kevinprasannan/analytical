@@ -1974,8 +1974,8 @@ the auto-memory `phase-status.md` for detail):
   the builder with 39 live strikes, zero page errors. **Test-workflow consequence:** Playwright must
   target a throwaway `VITE_SHARE_MODE=0 npm run dev -- --host 127.0.0.1 --port 5174`; the shared
   `:5173` is a *built* bundle, so run `scripts/share.ps1 -Rebuild` (or `npx vite build`) after
-  frontend changes. **Open recommendation (owner sign-off — dependency change):** upgrade Vite to a
-  patched 6.x so the dev server stops being exploitable too. Accepted weak points: one shared
+  frontend changes. **Done 2026-12-06:** Vite upgraded to 6.4.6, so the dev server's
+  `/@fs` trick now returns 403 too. Accepted weak points: one shared
   password; viewers can read everything; quick tunnels have no uptime guarantee.
 - **Gold / USD-INR history — data, front UI and Astro** (owner 2026-09-21 — "gold data day wise inr and india can we get as
   much can inr and usd" → "front ui and astro also need mainly need to astro planet transit also"; `docs/DEVELOPMENT.md`,
@@ -4121,6 +4121,17 @@ the auto-memory `phase-status.md` for detail):
   22 missing sessions (9 & 20 Nov everywhere, 16–20 Nov on the Jan futures) — **not yet
   written; the owner runs it without `--dry-run`.**
 
+- **Frontend tooling fix** (2026-12-06, owner "go both"): Vite 6.0.3 → **6.4.6** (closes the dev-server
+  `/@fs` file leak — verified 403) and `@types/node` 24.19.4 added. TS configs restructured the way
+  Vite's templates do: `tsconfig.json` is now a solution file referencing `tsconfig.app.json`
+  (src + tests + vitest.setup.ts, the old root options) and `tsconfig.node.json` (vite.config /
+  vite.share / vite.guard) — the config errors that used to stop `tsc -b` before any real check
+  are gone, and `npx tsc -p tsconfig.app.json` / `-p tsconfig.node.json` are now the real checks
+  (no more temp copy). Vitest stays 2.1.8 (its types target its own Vite 5), so the `test` block
+  is typed as `InlineConfig` and passed via `as UserConfig`. Node config type-checks clean;
+  vitest 39/40 (old dashboard baseline); `vite build` clean. **`npm run build` still fails** — the
+  type-check now reaches the ~451 pre-existing app type errors (mostly `noUncheckedIndexedAccess`,
+  ~60 files). Use `npx vite build` until those are fixed.
 Not done: live Upstox checkpoints A–G (need a real token); frontend
 build/lint/test; **Phase S — S3/S4** (real Upstox WS adapter once `docs/11` §5
 S-1..S-7 is confirmed + `protobuf` signed off; then deploy).

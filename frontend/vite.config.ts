@@ -1,4 +1,5 @@
-import { defineConfig } from "vite";
+import { defineConfig, type UserConfig } from "vite";
+import type { InlineConfig } from "vitest/node";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
 import { shareMiddleware } from "./vite.share";
@@ -11,6 +12,15 @@ const share = shareMiddleware({
   password: process.env.SHARE_PASSWORD,
   allowWrite: (process.env.VITE_WRITE_ALLOW ?? "").split(",").map((x) => x.trim()).filter(Boolean),
 });
+
+// Vitest 2 types its config against its own bundled Vite 5, so the `test` block is typed on its
+// own and handed to Vite 6's `defineConfig` as extra config (Vitest reads it at runtime).
+const test: InlineConfig = {
+  environment: "jsdom",
+  globals: true,
+  setupFiles: ["./vitest.setup.ts"],
+  css: false,
+};
 
 export default defineConfig({
   plugins: [
@@ -41,13 +51,9 @@ export default defineConfig({
     },
   },
   // `vite preview` serves the built, static app only — unlike the dev server it has no /@fs file
-  // route (Vite 6.0.3's dev server can be tricked into reading files outside the project).
+  // route (Vite 6.0.3's dev server could be tricked into reading files outside the project — fixed
+  // by the 6.4.6 upgrade, 2026-12-06; still share only the preview).
   // The shared instance runs this; the proxy is inherited from `server.proxy`.
   preview: { host: true, port: 5173, strictPort: true, allowedHosts: true },
-  test: {
-    environment: "jsdom",
-    globals: true,
-    setupFiles: ["./vitest.setup.ts"],
-    css: false,
-  },
-});
+  test,
+} as UserConfig);
