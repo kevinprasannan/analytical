@@ -215,11 +215,10 @@ class AnalysisService:
         self, run_id: int, inst: InstrumentView, plan: PlannedAnalysis, scope_key: str
     ) -> None:
         from analytical_core.enums import AnalysisStatus as _AS
-        from analytical_core.market_profile import MarketProfileConfig, market_profile
-        from analytical_core.market_profile.events import MP_EVENTS_VERSION
+        from analytical_core.market_profile import MarketProfileConfig
         from analytical_core.results import AnalysisResult as _AR
         from analytical_core.versioning import ALGO_VERSION as _AV
-        from app.db.repositories.protocols import MarketProfileSessionWrite
+        from app.analysis.mp_sessions import build_and_store_session, effective_hash
         from app.ingestion.session import nse_session_window
 
         assert self.market_data is not None and self.market_profile_repo is not None
@@ -230,8 +229,7 @@ class AnalysisService:
             instrument_id=inst.id, timeframe=Timeframe.M5, provider=self.provider_id, limit=200
         )
         bars = [b for b in bars_all if window.open_utc <= b.ts.astimezone(UTC) <= window.close_utc]
-        # event-layer version folded in so an MP_EVENTS_VERSION bump forces recompute
-        eff_hash = params_hash({"mp": cfg.hashable(), "mp_events_v": MP_EVENTS_VERSION})
+        eff_hash = effective_hash(cfg)
 
         if len(bars) < cfg.min_periods_for_result:
             res = _insufficient(
@@ -252,99 +250,25 @@ class AnalysisService:
             if self._carry(run_id, inst, plan, scope_key, fake, eff_hash):
                 return
 
-        series = _ohlcv_series(bars, Timeframe.M5)
-        out = market_profile(
-            series,
-            config=cfg,
-            session_open=window.open_utc,
-            session_close=window.close_utc,
-            session_date=sdate,
+        build = build_and_store_session(
+            self.market_profile_repo,
+            instrument_id=inst.id,
+            contract_key=inst.contract_key,
             instrument_type=inst.instrument_type,
             has_volume=inst.has_volume,
-            price_ref=float(bars[0].open),
-            underlying_symbol=inst.contract_key.split("-")[0],
+            session_date=sdate,
+            window=window,
+            bars=bars,
+            cfg=cfg,
             now=self.now,
         )
-        if out.status != "OK":
+        out = build.out
+        if not build.ok:
             res = _insufficient(
                 "market_profile", plan.scope, self.now, out.reason or "insufficient"
             )
             self._persist(run_id, inst, plan, scope_key, res, bars_used=len(bars), coverage=None)
             return
-
-        # -- Market Profile event layer (docs/14) — never breaks the cycle -------
-        from analytical_core.market_profile import (
-            PriorProfile,
-            event_result_to_dict,
-            run_event_engine,
-        )
-
-        prior_ref = self.market_profile_repo.get_prior_session(inst.id, sdate, "TPO")
-        prior = (
-            PriorProfile(
-                session_date=str(prior_ref.session_date),
-                poc=prior_ref.poc,
-                vah=prior_ref.vah,
-                val=prior_ref.val,
-                high=prior_ref.session_high,
-                low=prior_ref.session_low,
-                close=prior_ref.close,
-            )
-            if prior_ref is not None
-            else PriorProfile(str(sdate), None, None, None, None, None, None)
-        )
-        try:
-            ev_res = run_event_engine(
-                series,
-                config=cfg,
-                session_open=window.open_utc,
-                session_close=window.close_utc,
-                session_date=sdate,
-                instrument_type=inst.instrument_type,
-                has_volume=inst.has_volume,
-                price_ref=float(bars[0].open),
-                underlying_symbol=inst.contract_key.split("-")[0],
-                prior=prior,
-                atr=None,
-                now=self.now,
-            )
-            events_blob: dict | None = event_result_to_dict(ev_res)
-        except Exception as exc:  # noqa: BLE001 - isolate the event layer
-            events_blob = {
-                "version": MP_EVENTS_VERSION,
-                "status": "ERROR",
-                "reason": str(exc)[:200],
-                "events": [],
-                "tensions": [],
-                "day_type": None,
-                "facts": None,
-            }
-
-        for ptype, pr in out.profiles.items():
-            self.market_profile_repo.upsert_session(
-                MarketProfileSessionWrite(
-                    instrument_id=inst.id,
-                    session_date=sdate,
-                    profile_type=ptype,
-                    bin_size=pr.bin_size,
-                    poc=pr.poc,
-                    vah=pr.vah,
-                    val=pr.val,
-                    ib_high=pr.ib_high,
-                    ib_low=pr.ib_low,
-                    session_high=pr.session_high,
-                    session_low=pr.session_low,
-                    profile_shape=pr.profile_shape,
-                    is_session_complete=pr.is_session_complete,
-                    close=pr.close,
-                    bins={"bins": pr.bins},
-                    events=events_blob if ptype == "TPO" else None,
-                    mp_events_version=MP_EVENTS_VERSION if ptype == "TPO" else None,
-                    source_max_ts=source_max_ts,
-                    algo_version=_AV,
-                    params_hash=eff_hash,
-                )
-            )
 
         tpo = out.profiles["TPO"]
         values = tpo.values(sdate, window.open_utc, window.close_utc)

@@ -933,6 +933,15 @@ derived from the parameters, not hard-coded.**
 
 `scope = SESSION`. `as_of_ts = session_open` (UTC).
 
+**Past sessions (catch-up, 2026-12-06).** The cycle profiles only *today*, so a day the
+worker missed (or whose M5 bars arrived later by backfill) has no
+`market_profile_sessions` row. `python -m app.analysis.mp_backfill [--days N | --start
+--end] [--instrument KEY] [--rebuild] [--dry-run]` builds the missing sessions oldest-first
+(each day's event layer sees the previous day as prior) for active tracked INDEX / FUTURE,
+skipping unfinished sessions and days with too few M5 bars. It writes session rows only —
+never `analysis_results` / `current_*`. Cycle and catch-up share one builder,
+`app.analysis.mp_sessions.build_and_store_session`.
+
 ### 10.1 `MarketProfileConfig`
 
 | param | default | meaning |

@@ -94,6 +94,10 @@ If a change makes `analytical_core` import from `app/`, the change is wrong.
   incremental pulls always re-fetch the forming tail; a periodic "re-verify last
   K finalized bars" pass repairs provider revisions (resolves M16).
 - Backfill mode (historical range) vs incremental mode (since watermark).
+  M1 is fetched from the **most-lagging** of the M1 / M5 / M15 / H1 watermarks
+  (INDEX / FUTURE only; options are never aggregated), because the aggregates are
+  built only from the M1 fetched in the same run — a run that advanced M1 alone
+  (`--timeframes M1,D1`) used to leave a permanent M5/M15/H1 hole (fixed 2026-12-06).
 - **Streaming (`app/ingestion/stream.py`) — optional, bounded** (decision 3, lock
   lifted 2026-08-30; built S1–S4). A separate long-running process
   (`analytical-worker stream` / the `streamer` Compose profile / an in-process

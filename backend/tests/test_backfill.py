@@ -321,3 +321,64 @@ def test_repair_only_reverifies_and_updates_without_extending_history():
         b for (iid, tf, _p, _ts), b in repo._bars.items() if iid == 1 and tf is Timeframe.M1
     )
     assert str(some.close) == "999"
+
+
+# ======================================================================================
+# M1 resumes from the most-lagging aggregate watermark (owner-flagged 2026-12-06: an
+# M1-only run left M5/M15/H1 holes that no later run filled)
+# ======================================================================================
+
+_OPT = BackfillTarget(3, "NSE_FO|99999", InstrumentType.OPTION, "NIFTY-OPT-2026-09-01-25000-CE")
+
+
+def _seed_wm(repo, iid: int, tf: Timeframe, ts: datetime) -> None:
+    from analytical_core.enums import WatermarkStatus
+    from app.db.repositories.market_data import WatermarkWrite
+
+    repo.upsert_watermark(
+        WatermarkWrite(
+            instrument_id=iid,
+            timeframe=tf,
+            data_kind=DataKind.OHLCV,
+            provider="upstox",
+            last_complete_ts=ts,
+            last_attempt_at=ts,
+            last_status=WatermarkStatus.OK,
+        )
+    )
+
+
+def _m1_from_dates(target, *, timeframes=None, h1_wm=datetime(2026, 8, 20, 8, 45, tzinfo=UTC)):
+    seen: list[str] = []
+
+    def rec(req: httpx.Request):
+        if "/minutes/1/" in str(req.url):
+            seen.append(str(req.url).rstrip("/").rsplit("/", 1)[-1])
+        return None
+
+    repo = MemoryMarketDataRepository()
+    iid = target.instrument_id
+    _seed_wm(repo, iid, Timeframe.M1, datetime(2026, 8, 27, 9, 59, tzinfo=UTC))
+    for tf in (Timeframe.M5, Timeframe.M15):
+        _seed_wm(repo, iid, tf, datetime(2026, 8, 27, 9, 45, tzinfo=UTC))
+    _seed_wm(repo, iid, Timeframe.H1, h1_wm)
+    svc, _ = _service(
+        _handler(m1_rows=_m1_rows(5), d1_rows=_d1_rows(["2026-08-27"]), on_request=rec), repo=repo
+    )
+    kw = {} if timeframes is None else {"timeframes": timeframes}
+    svc.run([target], **kw)
+    return sorted(seen)
+
+
+def test_m1_resumes_from_a_lagging_aggregate_watermark():
+    assert _m1_from_dates(IDX)[0].startswith("2026-08-20")
+
+
+def test_m1_only_run_and_options_ignore_aggregate_watermarks():
+    assert _m1_from_dates(IDX, timeframes=(Timeframe.M1, Timeframe.D1))[0].startswith("2026-08-27")
+    assert _m1_from_dates(_OPT)[0].startswith("2026-08-27")
+
+
+def test_aggregates_in_step_with_m1_add_no_extra_fetch():
+    same = datetime(2026, 8, 27, 9, 45, tzinfo=UTC)
+    assert _m1_from_dates(IDX, h1_wm=same)[0].startswith("2026-08-27")

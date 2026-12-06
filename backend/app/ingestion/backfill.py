@@ -220,6 +220,37 @@ class BackfillService:
                 ),
             )
 
+        # The aggregated grids are built only from the M1 fetched in this run, so resume
+        # M1 from whichever of M1 / M5 / M15 / H1 is furthest behind. Otherwise a run that
+        # advanced only M1 (e.g. ``--timeframes M1,D1``) leaves a permanent hole in the
+        # aggregates — every later run starts past it. Options are never aggregated.
+        if target.instrument_type is not InstrumentType.OPTION:
+            for tf in _AGG_TIMEFRAMES:
+                if tf not in self._timeframes:
+                    continue
+                wm = self._repo.get_watermark(
+                    instrument_id=target.instrument_id,
+                    timeframe=tf,
+                    data_kind=DataKind.OHLCV,
+                    provider=self._provider_id,
+                )
+                if repair_only:
+                    agg_candidate = (
+                        (wm.last_complete_ts - timedelta(minutes=k))
+                        if wm and wm.last_complete_ts
+                        else end - timedelta(days=s.backfill_repair_window_days)
+                    )
+                else:
+                    agg_candidate = max(
+                        m1_floor,
+                        (
+                            (wm.last_complete_ts - timedelta(minutes=k))
+                            if wm and wm.last_complete_ts
+                            else m1_floor
+                        ),
+                    )
+                m1_candidate = min(m1_candidate, agg_candidate)
+
         return BackfillPlan(
             m1_start=_session_floor(m1_candidate),
             d1_start=d1_candidate,
