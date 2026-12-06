@@ -95,3 +95,4 @@ tools/
 
 # ---- regenerable gold CSVs (backend/scripts/fetch_gold.py) ----
 backend/data/gold/
+backend/data/insurance/

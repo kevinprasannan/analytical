@@ -932,4 +932,39 @@ class FyersRealizedPnl(Base):
     fetched_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
 
 
+class IrdaiLifeNewBusiness(Base):
+    """IRDAI "Monthly Business Figures — Life" (owner 2026-11-25 — insurance master data).
+
+    One row per (``as_of`` month-end, ``entity``, ``category``) as published by IRDAI and crawled
+    by ``scripts/fetch_irdai_life.py``; loaded by ``python -m app.insurance.loader load``.
+    ``entity`` is the insurer name **as printed that month** (IRDAI renames insurers over time —
+    e.g. "Bajaj Allianz Life" → "Bajaj Life") plus the "Private Total" / "Grand Total" rows
+    (``entity_kind``). ``category`` is ``Total`` or one of the five premium types. ``*_month`` is
+    the figure for that calendar month, ``*_ytd`` the financial-year-to-date (Apr → as_of) figure.
+    Premium and sum assured are ₹ crore; policies and lives are counts. Reference data only —
+    not ingested by the worker, not analysed or scored."""
+
+    __tablename__ = "irdai_life_new_business"
+    __table_args__ = (
+        UniqueConstraint("as_of", "entity", "category", name="irdai_life_nb_identity"),
+    )
+
+    id: Mapped[int] = _pk()
+    as_of: Mapped[date] = mapped_column(Date, nullable=False)
+    entity: Mapped[str] = mapped_column(String(160), nullable=False)
+    entity_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    category: Mapped[str] = mapped_column(String(48), nullable=False)
+    fyp_month: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    fyp_ytd: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    fyp_ytd_share_pct: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    policies_month: Mapped[Decimal | None] = mapped_column(Numeric(20, 2))
+    policies_ytd: Mapped[Decimal | None] = mapped_column(Numeric(20, 2))
+    lives_month: Mapped[Decimal | None] = mapped_column(Numeric(20, 2))
+    lives_ytd: Mapped[Decimal | None] = mapped_column(Numeric(20, 2))
+    sum_assured_month: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    sum_assured_ytd: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    source_file: Mapped[str | None] = mapped_column(String(128))
+    loaded_at: Mapped[datetime] = mapped_column(_TS, server_default=func.now(), nullable=False)
+
+
 ALL_TABLES = tuple(Base.metadata.sorted_tables)
