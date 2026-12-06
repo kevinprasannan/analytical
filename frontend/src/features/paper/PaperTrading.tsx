@@ -78,6 +78,7 @@ const sourceLabel: Record<string, string> = {
   STOP_LOSS: "stop-loss",
   TARGET: "target",
   SQUARE_OFF: "square-off",
+  DAILY_LOSS: "daily-loss limit",
 };
 
 // ---------------------------------------------------------------- account
@@ -583,6 +584,8 @@ function StatsPanel() {
 const RULE_FIELDS: { key: keyof PaperRulesIn; label: string; kind: "num" | "int" | "bool" | "time" }[] = [
   { key: "starting_capital", label: "Starting capital ₹", kind: "num" },
   { key: "max_daily_loss", label: "Max loss per day ₹", kind: "num" },
+  { key: "count_open_risk", label: "Daily limit counts open risk (to stops)", kind: "bool" },
+  { key: "daily_loss_autoclose", label: "Close all positions when daily limit hit", kind: "bool" },
   { key: "max_risk_per_trade", label: "Max risk per trade ₹", kind: "num" },
   { key: "require_stop_loss", label: "Stop-loss required", kind: "bool" },
   { key: "max_open_positions", label: "Max open positions", kind: "int" },

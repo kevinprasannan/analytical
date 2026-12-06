@@ -39,10 +39,10 @@ def test_option_buy_charges_by_hand() -> None:
     assert c.exchange == D("2.63")  # 7500 × 0.03503% = 2.627
     assert c.sebi == D("0.01")  # 0.0075
     assert c.stamp_duty == D("0.23")  # 7500 × 0.003% = 0.225
-    assert c.ipft == D("0.04")  # 0.0375
-    # GST 18% × (20 + 2.62725 + 0.0075 + 0.0375) = 4.0806
-    assert c.gst == D("4.08")
-    assert c.total == D("26.99")  # 20 + 2.63 + 0.01 + 0.23 + 0.04 + 4.08
+    assert c.ipft == D("0.00")  # Fyers shows no IPFT (checked on real rows, docs/18 §4)
+    # GST 18% × (20 + 2.62725 + 0.0075) = 4.07423
+    assert c.gst == D("4.07")
+    assert c.total == D("26.94")  # 20 + 2.63 + 0.01 + 0.23 + 4.07
 
 
 def test_option_sell_has_stt_no_stamp() -> None:
@@ -248,3 +248,116 @@ def test_stop_wins_when_both_trigger_and_missing_price_skips() -> None:
         CloseReason.STOP_LOSS
     )
     assert decide_exits(p, {}, _ist(11, 0), time(15, 15)) == []
+
+
+# ------------------------------------------------- checked against real Fyers rows (docs/18 §4)
+def test_sensex_option_uses_bse_exchange_rate() -> None:
+    from app.paper.charges import exchange_of
+
+    assert exchange_of("SENSEX-OPT-2026-12-10-85000-CE") == "BSE"
+    assert exchange_of("NIFTY-OPT-2026-12-08-25700-CE") == "NSE"
+    bse = fill_charges(Product.OPTION, Side.BUY, 20, D("100"), exchange="BSE")
+    assert bse.exchange == D("0.83")  # 2000 × 0.0415%
+    assert fill_charges(Product.OPTION, Side.BUY, 20, D("100")).exchange == D("0.70")
+
+
+def _mtf_fill(day_h: int, sym: str, side: Side, qty: int, px: str):
+    from app.paper.model import Fill
+
+    return Fill(_nov20(day_h), sym, Product.EQ_MTF, side, qty, D(px), D("0"))
+
+
+def _nov20(h: int) -> datetime:
+    return datetime(2026, 11, 20, h, 0, tzinfo=IST)
+
+
+def test_same_day_mtf_round_trip_is_charged_as_intraday() -> None:
+    """Owner's real 20-Nov-2026 TATASTEEL day: MTF buy 250 @175.37, sell 250 @178 —
+    Fyers charged intraday brokerage on both orders and intraday STT (₹11)."""
+    from app.paper.charges import fill_charges_same_day
+    from app.paper.service import _same_day_squared
+
+    buy = fill_charges(Product.EQ_MTF, Side.BUY, 250, D("175.37"))
+    prior = [_mtf_fill(10, "TATASTEEL", Side.BUY, 250, "175.37")]
+    iq, opx, done = _same_day_squared(prior, "TATASTEEL", Side.SELL, 250, date(2026, 11, 20))
+    assert iq == 250 and opx == D("175.37") and done == [(250, D("175.37"))]
+    sell = fill_charges_same_day(
+        Product.EQ_MTF,
+        Side.SELL,
+        250,
+        D("178"),
+        intraday_qty=iq,
+        opposite_price=opx,
+        completed_opposite=done,
+    )
+    assert buy.brokerage + sell.brokerage == D("26.50")  # 13.15 + 13.35 (0.03% each)
+    assert buy.stt + sell.stt == D("11.13")  # 44,500 × 0.025%; real contract: ₹11
+    assert buy.stamp_duty + sell.stamp_duty == D("1.32")  # 43,842.50 × 0.003%
+    assert sell.dp == D("0")  # squared off — nothing delivered
+
+
+def test_partly_squared_earlier_order_keeps_its_brokerage() -> None:
+    """Owner's real 26-Oct-2026 NHPC day: MTF sell 1000 @70.62, then buy 500 @70.55 —
+    only the buy is intraday; the sell's ₹20 brokerage stands."""
+    from app.paper.charges import fill_charges_same_day
+    from app.paper.service import _same_day_squared
+
+    prior = [_mtf_fill(10, "NHPC", Side.SELL, 1000, "70.62")]
+    iq, opx, done = _same_day_squared(prior, "NHPC", Side.BUY, 500, date(2026, 11, 20))
+    assert iq == 500 and done == []
+    b = fill_charges_same_day(
+        Product.EQ_MTF, Side.BUY, 500, D("70.55"), intraday_qty=iq, opposite_price=opx
+    )
+    assert b.brokerage == D("10.58")  # 35,275 × 0.03%
+    # buy-side intraday STT 0; the sell leg's 500 re-rated 0.1% -> 0.025%: 8.83 - 35.31
+    assert b.stt == D("-26.48")
+
+
+def test_no_same_day_opposite_is_plain_delivery() -> None:
+    from app.paper.charges import fill_charges_same_day
+
+    c = fill_charges_same_day(
+        Product.EQ_DELIVERY, Side.BUY, 10, D("100"), intraday_qty=0, opposite_price=None
+    )
+    assert c == fill_charges(Product.EQ_DELIVERY, Side.BUY, 10, D("100"))
+
+
+# ------------------------------------------- daily loss counts open risk (replay 2026-12-04)
+def _opt_order(price: str, stop: str, qty: int = 65):
+    from app.paper.model import InstrumentInfo, OrderRequest
+
+    info = InstrumentInfo(
+        symbol="NIFTY-OPT-2026-12-08-25750-CE",
+        product=Product.OPTION,
+        lot_size=65,
+        option_type="CE",
+        strike=D("25750"),
+        expiry=date(2026, 12, 8),
+        expiry_rank=1,
+        strikes_from_atm=2,
+    )
+    return OrderRequest(info, Side.BUY, qty, D(price), D(stop), None)
+
+
+def test_open_risk_counts_against_the_daily_limit() -> None:
+    """The 4-Dec replay: three ₹975-risk positions were each fine on their own but lost
+    ₹4,462 together. With two already open (₹1,950 at risk), a third ₹975 trade breaks
+    the ₹2,000 daily limit."""
+    from app.paper.model import Position
+    from app.paper.rules import AccountSnapshot, RuleConfig, check_order, open_risk
+
+    t0 = datetime(2026, 12, 4, 10, 30, tzinfo=IST)
+    pos = {
+        s: Position(s, Product.OPTION, 65, D("200"), t0, D("0"), D("185"), None) for s in ("A", "B")
+    }
+    risk = open_risk(pos, {"A": D("200"), "B": D("200")})
+    assert risk == D("1950")
+    snap = AccountSnapshot(pos, D("0"), 2, D("26000"), open_risk=risk)
+    v = check_order(_opt_order("168", "153"), snap, RuleConfig(), t0)
+    assert "daily_loss_open_risk" in {x.rule for x in v}
+    # switched off -> only the old rules apply
+    v2 = check_order(_opt_order("168", "153"), snap, RuleConfig(count_open_risk=False), t0)
+    assert "daily_loss_open_risk" not in {x.rule for x in v2}
+    # a position with no stop counts its whole current value
+    naked = {"A": Position("A", Product.OPTION, 65, D("200"), t0, D("0"), None, None)}
+    assert open_risk(naked, {"A": D("210")}) == D("13650")

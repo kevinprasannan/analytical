@@ -209,3 +209,29 @@ def test_far_strike_rejected_by_atm_rule(session, chain) -> None:
         price_fn=Feed({"P|NIFTY-INDEX": D("25810"), f"P|{chain[25900]}": D("10")}),
     )
     assert "option_strike" in {v.rule for v in res.violations}
+
+
+def test_daily_loss_kill_switch_closes_everything(session, chain) -> None:
+    svc.update_rules(
+        session,
+        {"max_daily_loss": "500", "count_open_risk": False, "max_risk_per_trade": "100000"},
+    )
+    for k in (25800, 25900):
+        r = svc.place_order(
+            session,
+            symbol=chain[k],
+            product=Product.OPTION,
+            side=Side.BUY,
+            qty=75,
+            stop_loss=D("1"),
+            now=MON_10,
+            price_fn=Feed({"P|NIFTY-INDEX": D("25810"), f"P|{chain[k]}": D("20")}),
+        )
+        assert r.accepted, r.violations
+    later = datetime(2026, 12, 7, 11, 0, tzinfo=IST)
+    down = Feed(
+        {"P|NIFTY-INDEX": D("25700"), f"P|{chain[25800]}": D("15"), f"P|{chain[25900]}": D("15")}
+    )
+    out = svc.run_autoclose(session, now=later, price_fn=down)  # 2 × 75 × ≈ −5 ≈ −750
+    assert len(out) == 2 and {o.order.source for o in out} == {CloseReason.DAILY_LOSS.value}
+    assert svc.positions_view(session, now=later, price_fn=down) == []

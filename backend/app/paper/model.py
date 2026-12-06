@@ -43,6 +43,7 @@ class CloseReason(StrEnum):
     STOP_LOSS = "STOP_LOSS"
     TARGET = "TARGET"
     SQUARE_OFF = "SQUARE_OFF"
+    DAILY_LOSS = "DAILY_LOSS"  # kill switch: the day's loss reached max_daily_loss
 
 
 @dataclass(frozen=True, slots=True)

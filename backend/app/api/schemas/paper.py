@@ -116,6 +116,8 @@ class PaperRulesIn(BaseModel):
 
     starting_capital: float | None = Field(None, gt=0)
     max_daily_loss: float | None = Field(None, gt=0)
+    count_open_risk: bool | None = None
+    daily_loss_autoclose: bool | None = None
     max_risk_per_trade: float | None = Field(None, gt=0)
     require_stop_loss: bool | None = None
     max_open_positions: int | None = Field(None, ge=1)

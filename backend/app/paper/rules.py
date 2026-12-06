@@ -23,6 +23,10 @@ IST = ZoneInfo("Asia/Kolkata")
 class RuleConfig:
     starting_capital: Decimal = Decimal("100000")
     max_daily_loss: Decimal = Decimal("2000")
+    #: count risk already open (to each stop) against ``max_daily_loss`` before a new entry
+    count_open_risk: bool = True
+    #: kill switch — close every open position once the day's P&L hits −``max_daily_loss``
+    daily_loss_autoclose: bool = True
     max_risk_per_trade: Decimal = Decimal("1000")
     require_stop_loss: bool = True
     max_open_positions: int = 3
@@ -80,6 +84,9 @@ class AccountSnapshot:
     day_pnl: Decimal  # today's realised + unrealised, net of today's charges
     trades_today: int
     capital_in_use: Decimal
+    #: loss if every open position went from its current price to its stop (no stop: its
+    #: whole current value)
+    open_risk: Decimal = Decimal("0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +168,16 @@ def check_order(
                         f"risk ₹{risk:.2f} > ₹{cfg.max_risk_per_trade} per trade",
                     )
                 )
+            worst = acct.day_pnl - acct.open_risk - risk
+            if cfg.count_open_risk and worst < -cfg.max_daily_loss:
+                v.append(
+                    RuleViolation(
+                        "daily_loss_open_risk",
+                        f"if every stop is hit the day ends at ₹{worst:.2f} "
+                        f"(day P&L ₹{acct.day_pnl:.2f}, open risk ₹{acct.open_risk:.2f}, "
+                        f"this trade ₹{risk:.2f}) — beyond the ₹{cfg.max_daily_loss} daily limit",
+                    )
+                )
     if order.target is not None:
         if (order.side is Side.BUY and order.target <= order.price) or (
             order.side is Side.SELL and order.target >= order.price
@@ -215,6 +232,21 @@ def check_order(
                 )
             )
     return v
+
+
+def open_risk(positions: dict[str, Position], marks: dict[str, Decimal]) -> Decimal:
+    """Loss if every open position moved from its current price to its stop-loss. A
+    position with no stop (or no price) counts its whole current value — the cautious read."""
+    total = Decimal("0")
+    for sym, p in positions.items():
+        mk = marks.get(sym, p.avg_price)
+        if p.stop_loss is None:
+            total += abs(p.net_qty) * mk
+        elif p.net_qty > 0:
+            total += max(mk - p.stop_loss, Decimal("0")) * p.net_qty
+        else:
+            total += max(p.stop_loss - mk, Decimal("0")) * -p.net_qty
+    return total
 
 
 def trading_day(ts: datetime) -> date:

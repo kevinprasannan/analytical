@@ -18,7 +18,12 @@ from sqlalchemy.orm import Session
 
 from app.db import models as m
 from app.paper.autoclose import decide_exits
-from app.paper.charges import fill_charges, mtf_interest_between
+from app.paper.charges import (
+    exchange_of,
+    fill_charges,
+    fill_charges_same_day,
+    mtf_interest_between,
+)
 from app.paper.ledger import (
     LedgerState,
     capital_used,
@@ -35,7 +40,13 @@ from app.paper.market import (
     resolve,
 )
 from app.paper.model import CloseReason, Fill, OrderRequest, Position, Product, Side
-from app.paper.rules import AccountSnapshot, RuleConfig, RuleViolation, check_order
+from app.paper.rules import (
+    AccountSnapshot,
+    RuleConfig,
+    RuleViolation,
+    check_order,
+    open_risk,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 TICK = Decimal("0.05")
@@ -223,6 +234,33 @@ def _fill_price(side: Side, ltp: Decimal, slippage_pct: Decimal) -> Decimal:
     return _to_tick(ltp * f)
 
 
+def _same_day_squared(
+    fills, symbol: str, side: Side, qty: int, today: date
+) -> tuple[int, Decimal | None, list[tuple[int, Decimal]]]:
+    """How much of a new ``qty`` order squares off a same-day opposite trade in ``symbol``
+    (charged intraday, as Fyers does), the average price of today's opposite fills, and —
+    when this order is the one that squares *all* of them off — those fills ``(qty, price)``
+    (their brokerage is then re-charged at the intraday rule)."""
+    buys = sells = 0
+    opp_qty, opp_val = 0, Decimal("0")
+    opp: list[tuple[int, Decimal]] = []
+    for f in fills:
+        if f.symbol != symbol or _ist_day(f.ts) != today:
+            continue
+        if f.side is Side.BUY:
+            buys += f.qty
+        else:
+            sells += f.qty
+        if f.side is not side:
+            opp_qty += f.qty
+            opp_val += f.price * f.qty
+            opp.append((f.qty, f.price))
+    before = min(buys, sells)
+    after = min(buys + (qty if side is Side.BUY else 0), sells + (qty if side is Side.SELL else 0))
+    completes = opp_qty > 0 and before < opp_qty <= after
+    return after - before, (opp_val / opp_qty if opp_qty else None), (opp if completes else [])
+
+
 def place_order(
     db: Session,
     *,
@@ -292,6 +330,7 @@ def place_order(
             day_pnl=_day_pnl(st, marks, today, fills),
             trades_today=_entries_today(db, acct.id, today),
             capital_in_use=total_capital_used(st.positions, marks),
+            open_risk=open_risk(st.positions, marks),
         )
         violations += check_order(
             OrderRequest(res.info, side, qty, fill, stop_loss, target), snap, cfg, now
@@ -324,7 +363,19 @@ def place_order(
         return PaperOrderResult(order, violations)
 
     assert fill is not None
-    cb = fill_charges(product, side, qty, fill)
+    if product in (Product.EQ_DELIVERY, Product.EQ_MTF):
+        iq, opp_px, done_opp = _same_day_squared(fills, sym, side, qty, today)
+        cb = fill_charges_same_day(
+            product,
+            side,
+            qty,
+            fill,
+            intraday_qty=iq,
+            opposite_price=opp_px,
+            completed_opposite=done_opp,
+        )
+    else:
+        cb = fill_charges(product, side, qty, fill, exchange=exchange_of(sym))
     breakdown = {k: str(v) for k, v in asdict(cb).items()}
     total = cb.total
     if product is Product.EQ_MTF and side is Side.SELL and pos is not None and pos.net_qty > 0:
@@ -439,7 +490,33 @@ def run_autoclose(
         return []
     marks = _marks(db, acct.id, st.positions, price_fn)
     out: list[PaperOrderResult] = []
-    for d in decide_exits(st.positions, marks, now, cfg.square_off):
+    today = _ist_day(now)
+    exits = {d.symbol: d for d in decide_exits(st.positions, marks, now, cfg.square_off)}
+    if (
+        cfg.daily_loss_autoclose
+        and _day_pnl(st, marks, today, _fills(db, acct.id)) <= -cfg.max_daily_loss
+    ):
+        # kill switch: the day's loss reached the limit — close everything that has a price
+        # (a position whose own stop / target / square-off also fired keeps that reason)
+        for sym, p in st.positions.items():
+            if sym not in marks:
+                continue
+            reason = exits[sym].reason if sym in exits else CloseReason.DAILY_LOSS
+            out.append(
+                place_order(
+                    db,
+                    symbol=sym,
+                    product=p.product,
+                    side=Side.SELL if p.net_qty > 0 else Side.BUY,
+                    qty=abs(p.net_qty),
+                    now=now,
+                    price_fn=price_fn,
+                    source=reason.value,
+                    close_reason=reason,
+                )
+            )
+        return out
+    for d in exits.values():
         out.append(
             place_order(
                 db,
